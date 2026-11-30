@@ -64,6 +64,16 @@ class SessionUITests(unittest.TestCase):
         self.assertIn("ECHO_CONTEXT_CHARS=9000", env)
         self.assertIn("ECHO_BROWSER_AUTO_INSTALL=0", env)
 
+    def test_config_get_reports_saved_values(self):
+        before = self._get("/api/config")
+        self.assertEqual(before["model"], self.cfg.model)
+        self.assertEqual(before["base_url"], self.cfg.base_url)
+        self.assertFalse(before["saved"])
+        self._post("/api/config", {"model": "llama3.1", "context_chars": 9000})
+        after = self._get("/api/config")
+        self.assertEqual(after["model"], "llama3.1")
+        self.assertEqual(after["context_chars"], 9000)
+
     def test_new_and_delete_session(self):
         new = self._post("/api/chat/new", {})
         self.assertIn("session", new)

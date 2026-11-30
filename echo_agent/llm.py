@@ -565,5 +565,15 @@ class LLM:
         headers = {}
         if self.cfg.api_key:
             headers["Authorization"] = "Bearer " + self.cfg.api_key
-        _get(self.cfg.base_url + "/models", headers)
-        return {"ok": True, "models": [], "model_present": True}
+        data = _get(self.cfg.base_url + "/models", headers)
+        models = []
+        for item in data.get("data", []) if isinstance(data, dict) else []:
+            if isinstance(item, dict):
+                name = item.get("id") or item.get("name") or ""
+                if name and str(name) not in models:
+                    models.append(str(name))
+        return {
+            "ok": True,
+            "models": models,
+            "model_present": (self.cfg.model in models) if models else True,
+        }

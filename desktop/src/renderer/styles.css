@@ -184,6 +184,9 @@ label input, label select, label textarea { margin-top: 6px; font-weight: 400; c
 .setup-head { display: flex; gap: 16px; align-items: center; margin-bottom: 18px; }
 .setup-head .boot-mark { margin: 0; }
 .setup-head p { margin: 4px 0 0; color: var(--muted); }
+.detected-row { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 18px; }
+.detected-row .detected { flex: 1; margin-bottom: 0; }
+.detected-row .btn { flex: none; white-space: nowrap; }
 .detected { padding: 10px 13px; border-radius: 10px; border: 1px solid var(--edge); background: var(--panel-2); color: var(--good); font-size: 12px; margin-bottom: 18px; }
 .detected.off { color: var(--warn); }
 .setup-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 20px; }

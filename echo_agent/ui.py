@@ -74,6 +74,28 @@ def _doc_payload(doc: Doc) -> dict:
     }
 
 
+def _config_payload(cfg: Config, saved: bool = False) -> dict:
+    return {
+        "home": str(cfg.home),
+        "provider": cfg.provider,
+        "model": cfg.model,
+        "base_url": cfg.base_url,
+        "embed_model": cfg.embed_model,
+        "temperature": cfg.temperature,
+        "max_tool_steps": cfg.max_tool_steps,
+        "auto_memory": cfg.auto_memory,
+        "system_prompt": cfg.system_prompt,
+        "llm_retries": cfg.llm_retries,
+        "llm_retry_delay": cfg.llm_retry_delay,
+        "context_chars": cfg.context_chars,
+        "context_summary_chars": cfg.context_summary_chars,
+        "browser_auto_install": cfg.browser_auto_install,
+        "ui_host": cfg.ui_host,
+        "ui_port": cfg.ui_port,
+        "saved": saved,
+    }
+
+
 def _snapshot(cfg: Config, db: Database, store: DocStore, memory: MemoryStore, session: str = "") -> dict:
     docs = [
         {
@@ -348,6 +370,9 @@ def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHT
                     self._send(200, {"provider": cfg.provider, "model": cfg.model, "models": info.get("models", []), "model_present": info.get("model_present", True)})
                 except LLMError as exc:
                     self._send(400, {"error": str(exc)})
+                return
+            if parsed.path == "/api/config":
+                self._send(200, _config_payload(cfg))
                 return
             if parsed.path == "/api/browser/status":
                 try:
@@ -702,25 +727,7 @@ def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHT
                             setattr(cfg, k, v)
                         if "base_url" in updates:
                             cfg.base_url = str(cfg.base_url).rstrip("/")
-                self._send(200, {
-                    "home": str(cfg.home),
-                    "provider": cfg.provider,
-                    "model": cfg.model,
-                    "base_url": cfg.base_url,
-                    "embed_model": cfg.embed_model,
-                    "temperature": cfg.temperature,
-                    "max_tool_steps": cfg.max_tool_steps,
-                    "auto_memory": cfg.auto_memory,
-                    "system_prompt": cfg.system_prompt,
-                    "llm_retries": cfg.llm_retries,
-                    "llm_retry_delay": cfg.llm_retry_delay,
-                    "context_chars": cfg.context_chars,
-                    "context_summary_chars": cfg.context_summary_chars,
-                    "browser_auto_install": cfg.browser_auto_install,
-                    "ui_host": cfg.ui_host,
-                    "ui_port": cfg.ui_port,
-                    "saved": bool(data),
-                })
+                self._send(200, _config_payload(cfg, saved=bool(data)))
                 return
             if path.startswith("/api/browser/"):
                 from .browser import browser_status, ensure_browser_installed, get_session, BrowserError

@@ -850,7 +850,13 @@
     document.title = `Echo — ${TITLES[name][0]}`;
     if (name === 'chat') updateChatHeader();
     if (name === 'settings') {
-      attempt(async () => { await loadConfig(); renderSettings(); await renderHealth(); await renderLog(); }, 'Cannot load settings');
+      attempt(async () => {
+        await loadConfig();
+        renderSettings();
+        await loadModels();
+        await renderHealth();
+        await renderLog();
+      }, 'Cannot load settings');
     }
     if (name === 'browser') attempt(renderBrowserStatus, 'Browser status unavailable');
     if (name === 'docs') renderDocs();
@@ -1429,16 +1435,20 @@
     state.config = await api('/api/config');
   }
 
+  async function fetchModels() {
+    const data = await api('/api/models');
+    const models = data.models || [];
+    fillModelDatalist('cfg-model-list', models);
+    if (!data.model_present && data.model) {
+      banner(`Model ${data.model} is not loaded in ${data.provider}. Pick one from the model list in Settings.`, 'bad');
+    }
+    $('model-pill').textContent = `model: ${data.model}`;
+    return data;
+  }
+
   async function loadModels() {
     try {
-      const data = await api('/api/models');
-      const list = $('cfg-model-list');
-      clear(list);
-      for (const name of data.models || []) list.append(el('option', '', name));
-      if (!data.model_present && data.model) {
-        banner(`Model ${data.model} is not loaded in ${data.provider}. Pick one from the model list in Settings.`, 'bad');
-      }
-      $('model-pill').textContent = `model: ${data.model}`;
+      await fetchModels();
     } catch (_) {
       $('model-pill').textContent = 'model unavailable';
     }
@@ -1471,7 +1481,7 @@
   }
 
   async function testModel() {
-    const data = await api('/api/models');
+    const data = await fetchModels();
     const models = (data.models || []).slice(0, 20);
     $('diag').textContent = [
       `Provider: ${data.provider}`,
@@ -1692,20 +1702,30 @@
     appInfo = await bridge.info();
     $('setup-home').textContent = `${appInfo.home}/.env`;
 
-    const setup = await bridge.setupInfo();
-    const models = setup.lmStudio.models || [];
-    $('setup-base-url').value = setup.lmStudio.baseUrl;
-    fillModelDatalist('setup-model-list', models);
-    if (models.length) {
-      $('setup-model').value = models[0];
-      $('setup-detected').textContent = `LM Studio detected · ${models.length} model${models.length === 1 ? '' : 's'} available.`;
-    } else {
-      $('setup-detected').textContent = 'LM Studio was not detected on port 1234. Enter an Ollama or OpenAI-compatible endpoint below.';
-      $('setup-detected').classList.add('off');
-    }
-
+    const setup = await refreshSetupInfo();
     if (setup.firstRun) showScreen('setup');
     else await startApp();
+  }
+
+  async function refreshSetupInfo() {
+    const button = $('setup-refresh');
+    button.disabled = true;
+    try {
+      const setup = await bridge.setupInfo();
+      const models = setup.lmStudio.models || [];
+      if (!$('setup-base-url').value.trim()) $('setup-base-url').value = setup.lmStudio.baseUrl;
+      fillModelDatalist('setup-model-list', models);
+      $('setup-detected').classList.toggle('off', !models.length);
+      if (models.length) {
+        if (!$('setup-model').value.trim()) $('setup-model').value = models[0];
+        $('setup-detected').textContent = `LM Studio detected · ${models.length} model${models.length === 1 ? '' : 's'} available.`;
+      } else {
+        $('setup-detected').textContent = 'LM Studio was not detected on port 1234. Start it, then refresh — or enter another endpoint below.';
+      }
+      return setup;
+    } finally {
+      button.disabled = false;
+    }
   }
 
   async function startApp() {
@@ -1741,6 +1761,11 @@
   }
 
   function wire() {
+    $('setup-refresh').addEventListener('click', () => attempt(async () => {
+      const setup = await refreshSetupInfo();
+      if (setup.lmStudio.models.length) banner('Model list refreshed.');
+    }, 'Cannot refresh models'));
+
     $('setup-connect').addEventListener('click', () => attempt(async () => {
       const provider = $('setup-provider').value;
       if (provider === 'openai' && !$('setup-base-url').value.trim()) {
