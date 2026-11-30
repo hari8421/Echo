@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import datetime
 from typing import Dict, List, Optional
 
@@ -20,8 +21,58 @@ from .util import now, trim
 # budget so a long schema cannot silently push the model past its context.
 TOOLS_CHARS = len(json.dumps(TOOL_SPECS, default=str))
 
+MODES = ("chat", "plan", "research", "write")
+PLAN_STATUSES = {"pending", "in_progress", "done"}
 
-def build_system_prompt(cfg: Config, db: Database, memory: MemoryStore) -> str:
+MODE_INSTRUCTIONS = {
+    "chat": "",
+    "plan": (
+        "Mode: PLAN. Investigate with read-only tools (list_docs, read_doc, "
+        "search_docs, recall, web_search, fetch_url) and produce a concrete, "
+        "numbered plan. Do not create or edit documents, draft social posts, or "
+        "control the browser. Call update_plan with the steps and keep statuses "
+        "current. Finish with the plan plus any genuine open questions."
+    ),
+    "research": (
+        "Mode: RESEARCH. Gather evidence with web_search and fetch_url, prefer "
+        "primary sources, and cite every important claim with a Markdown link. "
+        "Separate facts from interpretation and say what you could not verify."
+    ),
+    "write": (
+        "Mode: WRITE. Produce polished Markdown with a clear structure. When the "
+        "user asks to save something, use the document tools; otherwise answer "
+        "in chat. Match the user's tone and keep the result ready to share."
+    ),
+}
+
+# Tools that are safe to use when the user explicitly asks for a plan.
+PLAN_MODE_TOOLS = {
+    "read_doc",
+    "list_docs",
+    "search_docs",
+    "recall",
+    "web_search",
+    "fetch_url",
+    "update_plan",
+}
+
+
+class ClientGone(Exception):
+    """The UI closed the stream (Stop button or window closed)."""
+
+
+def _valid_mode(value: str) -> str:
+    value = (value or "chat").strip().lower()
+    return value if value in MODES else "chat"
+
+
+def build_system_prompt(
+    cfg: Config,
+    db: Database,
+    memory: MemoryStore,
+    mode: str = "chat",
+    plan: Optional[List[dict]] = None,
+) -> str:
     today = datetime.now().astimezone().strftime("%A, %d %B %Y")
     lines = [
         "You are Echo, a local-first AI assistant running on the user's machine.",
@@ -39,9 +90,19 @@ def build_system_prompt(cfg: Config, db: Database, memory: MemoryStore) -> str:
         "- Be concise, specific, and practical. Ask a short question only when truly ambiguous.",
         "- Tools return JSON. On {\"error\": ...}, read it, adjust, and try a different approach. Never repeat identical failing calls.",
         "- Work in small steps so failures are cheap.",
+        "- For work with three or more steps, call update_plan first and update it as you make progress.",
+        "- Answer in Markdown. Use short sections, bullets, tables when useful, and fenced code blocks with a language tag.",
         "",
         "Library: %d document(s). Memory: %d item(s)." % (db.doc_count(), memory.count()),
     ]
+    instruction = MODE_INSTRUCTIONS.get(mode, "")
+    if instruction:
+        lines.extend(["", instruction])
+    if plan:
+        lines.append("")
+        lines.append("Visible task plan (keep it current):")
+        for step in plan[:12]:
+            lines.append("- [%s] %s" % (step.get("status", "pending"), step.get("title", "")))
     recent = memory.all(12)
     if recent:
         lines.append("")
@@ -83,6 +144,27 @@ def _shrink_history(history: List[dict], budget: int) -> List[dict]:
     return [{"role": "user", "content": trim(str(last.get("content") or ""), max(500, budget))}]
 
 
+def _summarize_arguments(arguments) -> dict:
+    if not isinstance(arguments, dict):
+        return {"input": trim(str(arguments), 220)}
+    summary = {}
+    for key, value in list(arguments.items())[:8]:
+        if isinstance(value, (dict, list)):
+            text = json.dumps(value, ensure_ascii=False, default=str)
+        else:
+            text = str(value)
+        summary[str(key)] = trim(text, 220)
+    return summary
+
+
+def _result_ok(output: str) -> bool:
+    try:
+        value = json.loads(output)
+    except (TypeError, ValueError):
+        return True
+    return not (isinstance(value, dict) and "error" in value)
+
+
 class Agent:
     def __init__(
         self,
@@ -94,6 +176,7 @@ class Agent:
         on_tool=None,
         session: Optional[str] = None,
         title: str = "New chat",
+        mode: Optional[str] = None,
     ):
         self.cfg = cfg
         self.db = db
@@ -105,15 +188,39 @@ class Agent:
         self.on_tool = on_tool
         self.session = session or "chat-" + datetime.now().strftime("%Y%m%d-%H%M%S")
         self.history: List[dict] = []
-        stamp = now()
+        self.compacted = False
+        self.last_usage: dict = {}
+        self.last_context: dict = {}
+        self.last_trace: List[dict] = []
+        self._cancelled = None
+
         row = self.db.session(self.session)
         self.title = title or (row["title"] if row else "New chat")
+        row_mode = "chat"
+        row_plan: List[dict] = []
+        if row:
+            try:
+                row_mode = row["mode"] or "chat"
+            except (IndexError, KeyError):
+                row_mode = "chat"
+            try:
+                value = json.loads(row["plan"] or "[]")
+                row_plan = value if isinstance(value, list) else []
+            except (TypeError, ValueError):
+                row_plan = []
+        self.mode = _valid_mode(mode or row_mode)
+        self.plan = [step for step in row_plan if isinstance(step, dict)][:12]
+
+        stamp = now()
         self.db.upsert_session(
             self.session,
             self.title,
             row["created_at"] if row else stamp,
             stamp,
+            mode=self.mode,
         )
+        if mode is not None and row and self.mode != _valid_mode(row_mode):
+            self.db.set_session_mode(self.session, self.mode)
 
     @classmethod
     def load(
@@ -137,100 +244,295 @@ class Agent:
             session=session,
             title=row["title"] if row else "New chat",
         )
-        for msg in db.session_messages(session):
-            if msg["role"] in {"user", "assistant"}:
-                agent.history.append({"role": msg["role"], "content": msg["content"] or ""})
+        agent.history = agent._history_from_db()
         return agent
+
+    def _history_from_db(self) -> List[dict]:
+        return [
+            {"role": msg["role"], "content": msg["content"] or ""}
+            for msg in self.db.session_messages(self.session, limit=500)
+            if msg["role"] in {"user", "assistant"}
+        ]
 
     def _touch(self, title: Optional[str] = None) -> None:
         if title and (self.title == "New chat" or not self.title):
             self.title = trim(title, 80)
-        self.db.upsert_session(self.session, self.title, now(), now())
+        self.db.upsert_session(self.session, self.title, now(), now(), mode=self.mode)
+
+    def set_mode(self, mode: str) -> str:
+        self.mode = _valid_mode(mode)
+        self.db.set_session_mode(self.session, self.mode)
+        return self.mode
+
+    def _tools(self) -> List[dict]:
+        if self.mode != "plan":
+            return TOOL_SPECS
+        return [
+            spec
+            for spec in TOOL_SPECS
+            if spec.get("function", {}).get("name") in PLAN_MODE_TOOLS
+        ]
+
+    def _context_stats(self, system_prompt: str, history: List[dict]) -> dict:
+        used = len(system_prompt) + TOOLS_CHARS + _history_chars(history)
+        budget = max(2000, self.cfg.context_chars)
+        return {
+            "used_chars": used,
+            "budget_chars": budget,
+            "percent": min(100, int(round(used * 100.0 / budget))),
+            "compacted": bool(self.compacted),
+        }
+
+    @staticmethod
+    def _emit(emit, kind: str, payload: dict) -> None:
+        if emit:
+            emit(kind, payload)
+
+    def _done_payload(self, answer: str, trace: List[dict], status: str = "done") -> dict:
+        return {
+            "answer": answer,
+            "trace": trace,
+            "usage": self.last_usage,
+            "context": self.last_context,
+            "session": self.session,
+            "title": self.title,
+            "mode": self.mode,
+            "plan": self.plan,
+            "status": status,
+        }
+
+    def _persist_answer(self, answer: str, trace: List[dict], status: str = "done") -> None:
+        meta = {
+            "trace": trace,
+            "usage": self.last_usage,
+            "context": self.last_context,
+            "mode": self.mode,
+            "status": status,
+        }
+        self.history.append({"role": "assistant", "content": answer})
+        self.db.add_message(
+            self.session,
+            "assistant",
+            answer,
+            now(),
+            json.dumps(meta, ensure_ascii=False, default=str),
+        )
+        self.last_trace = trace
+        self._touch()
+
+    def _set_plan(self, arguments: dict) -> List[dict]:
+        steps = arguments.get("steps") if isinstance(arguments, dict) else None
+        if not isinstance(steps, list):
+            raise ValueError("steps must be a list of {title, status} objects")
+        plan: List[dict] = []
+        for item in steps[:12]:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            if not title:
+                continue
+            status = str(item.get("status") or "pending").strip().lower().replace(" ", "_")
+            if status not in PLAN_STATUSES:
+                status = "pending"
+            plan.append({"title": trim(title, 160), "status": status})
+        if not plan:
+            raise ValueError("the plan needs at least one step with a title")
+        self.plan = plan
+        self.db.set_session_plan(self.session, json.dumps(plan, ensure_ascii=False))
+        return plan
 
     def chat(self, text: str) -> str:
-        text = (text or "").strip()
-        if not text:
-            return ""
-        self.store.sync()
-        self.history.append({"role": "user", "content": text})
-        self.db.add_message(self.session, "user", text, now())
-        self._touch(text)
+        return self._run(text, emit=None)
 
+    def chat_stream(self, text: str, emit, cancelled=None) -> str:
+        return self._run(text, emit=emit, cancelled=cancelled)
+
+    def retry_stream(self, emit, cancelled=None) -> str:
+        return self._run("", emit=emit, retry=True, cancelled=cancelled)
+
+    def _check_cancel(self) -> None:
+        if self._cancelled is not None and self._cancelled():
+            raise ClientGone()
+
+    def _run(self, text: str, emit=None, retry: bool = False, cancelled=None) -> str:
+        self._cancelled = cancelled
+        if retry:
+            self.db.delete_last_assistant(self.session)
+            self.history = self._history_from_db()
+            if not self.history or self.history[-1].get("role") != "user":
+                raise ValueError("There is no user message to retry in this chat.")
+            text = str(self.history[-1].get("content") or "")
+        else:
+            text = (text or "").strip()
+            if not text:
+                return ""
+            self.store.sync()
+            self.history.append({"role": "user", "content": text})
+            self.db.add_message(self.session, "user", text, now())
+            self._touch(text)
+
+        self.compacted = False
+        self.last_usage = {}
+        self.last_context = {}
+        self.last_trace = []
+        trace: List[dict] = []
+        turn_text: List[str] = []
         seen_calls: Dict[str, int] = {}
-        system_prompt = build_system_prompt(self.cfg, self.db, self.memory)
-        for _step in range(self.cfg.max_tool_steps):
-            messages = [{"role": "system", "content": system_prompt}] + self._trimmed_history(
-                len(system_prompt) + TOOLS_CHARS
-            )
-            response = self.llm.chat(messages, tools=TOOL_SPECS)
-            calls = response.get("tool_calls") or []
-            if calls:
-                self.history.append(
+        system_prompt = build_system_prompt(
+            self.cfg, self.db, self.memory, mode=self.mode, plan=self.plan
+        )
+
+        try:
+            for step in range(self.cfg.max_tool_steps):
+                self._check_cancel()
+                tools = self._tools()
+                history = self._trimmed_history(len(system_prompt) + TOOLS_CHARS)
+                messages = [{"role": "system", "content": system_prompt}] + history
+                self.last_context = self._context_stats(system_prompt, history)
+                self._emit(
+                    emit,
+                    "status",
                     {
-                        "role": "assistant",
-                        "content": response.get("content") or "",
-                        "tool_calls": calls,
-                    }
+                        "text": "Thinking…" if step == 0 else "Working…",
+                        "step": step + 1,
+                        "context": self.last_context,
+                    },
                 )
-                stuck = ""
-                for call in calls:
-                    arguments = call.get("arguments") or {}
-                    signature = "%s:%s" % (
-                        call.get("name", ""),
-                        json.dumps(arguments, sort_keys=True, default=str),
+
+                if emit and hasattr(self.llm, "stream_chat"):
+                    def on_event(kind, value):
+                        self._check_cancel()
+                        if kind == "token":
+                            turn_text.append(str(value))
+                        self._emit(emit, kind, {"text": str(value)})
+
+                    response = self.llm.stream_chat(messages, tools=tools, emit=on_event)
+                else:
+                    response = self.llm.chat(messages, tools=tools)
+                    if emit and response.get("content"):
+                        self._check_cancel()
+                        turn_text.append(str(response["content"]))
+                        self._emit(emit, "token", {"text": str(response["content"])})
+
+                self._check_cancel()
+                usage = response.get("usage") or {}
+                if usage:
+                    self.last_usage = usage
+                calls = response.get("tool_calls") or []
+                if calls:
+                    self.history.append(
+                        {
+                            "role": "assistant",
+                            "content": response.get("content") or "",
+                            "tool_calls": calls,
+                        }
                     )
-                    seen_calls[signature] = seen_calls.get(signature, 0) + 1
-                    if seen_calls[signature] > 2:
-                        stuck = call.get("name") or "?"
+                    stuck = ""
+                    for call in calls:
+                        self._check_cancel()
+                        name = call.get("name") or ""
+                        arguments = call.get("arguments") or {}
+                        if not isinstance(arguments, dict):
+                            arguments = {"input": arguments}
+                        signature = "%s:%s" % (
+                            name,
+                            json.dumps(arguments, sort_keys=True, default=str),
+                        )
+                        seen_calls[signature] = seen_calls.get(signature, 0) + 1
+                        if seen_calls[signature] > 2:
+                            stuck = name or "?"
+                            self.history.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call.get("id", ""),
+                                    "name": name,
+                                    "content": json.dumps(
+                                        {
+                                            "error": "Identical call already ran twice; "
+                                            "not executed again. Answer with what you have."
+                                        }
+                                    ),
+                                }
+                            )
+                            break
+
+                        if self.on_tool:
+                            self.on_tool(name, arguments)
+                        entry = {
+                            "id": call.get("id") or "tool-%d" % (len(trace) + 1),
+                            "name": name,
+                            "arguments": _summarize_arguments(arguments),
+                            "status": "running",
+                        }
+                        trace.append(entry)
+                        self._emit(emit, "tool_start", entry)
+                        started = time.time()
+
+                        if name == "update_plan":
+                            try:
+                                plan = self._set_plan(arguments)
+                                output = json.dumps({"ok": True, "plan": plan})
+                                entry["status"] = "ok"
+                                entry["preview"] = "Plan updated (%d steps)" % len(plan)
+                                self._emit(emit, "plan", {"plan": plan})
+                            except ValueError as exc:
+                                output = json.dumps({"error": str(exc)})
+                                entry["status"] = "error"
+                                entry["preview"] = str(exc)
+                        else:
+                            output = self.runner.run(name, arguments)
+                            entry["status"] = "ok" if _result_ok(output) else "error"
+                            entry["preview"] = trim(output, 800)
+
+                        entry["duration_ms"] = int((time.time() - started) * 1000)
+                        self._emit(emit, "tool_end", entry)
                         self.history.append(
                             {
                                 "role": "tool",
                                 "tool_call_id": call.get("id", ""),
-                                "name": call.get("name", ""),
-                                "content": json.dumps(
-                                    {
-                                        "error": "Identical call already ran twice; "
-                                        "not executed again. Answer with what you have."
-                                    }
-                                ),
+                                "name": name,
+                                "content": output,
                             }
                         )
-                        break
-                    if self.on_tool:
-                        self.on_tool(call.get("name", "?"), arguments)
-                    output = self.runner.run(call.get("name", ""), arguments)
-                    self.history.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call.get("id", ""),
-                            "name": call.get("name", ""),
-                            "content": output,
-                        }
-                    )
-                if stuck:
-                    answer = (
-                        "I stopped because `%s` repeated the same call without "
-                        "progress. Nothing was lost — tell me what to try instead, "
-                        "or narrow the request." % stuck
-                    )
-                    self.history.append({"role": "assistant", "content": answer})
-                    self.db.add_message(self.session, "assistant", answer, now())
-                    self._touch()
-                    return answer
-                continue
+                    if stuck:
+                        answer = (
+                            "I stopped because `%s` repeated the same call without "
+                            "progress. Nothing was lost — tell me what to try instead, "
+                            "or narrow the request." % stuck
+                        )
+                        self._persist_answer(answer, trace, status="stopped")
+                        self._emit(emit, "usage", {"usage": self.last_usage, "context": self.last_context})
+                        self._emit(emit, "done", self._done_payload(answer, trace, "stopped"))
+                        return answer
+                    continue
 
-            answer = (response.get("content") or "").strip()
-            if not answer:
-                answer = "The model returned an empty reply. Try again or rephrase."
-            self.history.append({"role": "assistant", "content": answer})
-            self.db.add_message(self.session, "assistant", answer, now())
-            self._touch()
-            return answer
+                self._check_cancel()
+                answer = (response.get("content") or "").strip()
+                if not answer:
+                    answer = "The model returned an empty reply. Try again or rephrase."
+                self._persist_answer(answer, trace)
+                self._emit(emit, "usage", {"usage": self.last_usage, "context": self.last_context})
+                self._emit(emit, "done", self._done_payload(answer, trace))
+                return answer
+        except ClientGone:
+            partial = "".join(turn_text).strip()
+            if partial:
+                try:
+                    self._persist_answer(
+                        partial + "\n\n_[Stopped by user.]_", trace, status="stopped"
+                    )
+                except Exception:
+                    pass
+            raise
 
-        return (
+        answer = (
             "I stopped after %d tool steps without finishing. Try a narrower "
             "request." % self.cfg.max_tool_steps
         )
+        self._persist_answer(answer, trace, status="stopped")
+        self._emit(emit, "usage", {"usage": self.last_usage, "context": self.last_context})
+        self._emit(emit, "done", self._done_payload(answer, trace, "stopped"))
+        return answer
 
     def _trimmed_history(self, reserved_chars: int = 0) -> List[dict]:
         """Keep the conversation inside the configured character budget.
@@ -248,6 +550,7 @@ class Agent:
         if _history_chars(history) <= budget:
             return history
 
+        self.compacted = True
         keep = min(len(history), max(6, self.cfg.max_tool_steps * 2))
         start = max(0, len(history) - keep)
         while start > 0 and history[start].get("role") != "user":

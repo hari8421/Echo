@@ -12,12 +12,13 @@ so document contents can never inject markup into the interface.
 from __future__ import annotations
 
 import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List
 from urllib.parse import parse_qs, urlparse
 
 from . import heal
-from .agent import Agent
+from .agent import Agent, ClientGone
 from .config import Config
 from .db import Database
 from .docs import Doc, DocError, DocStore
@@ -97,6 +98,7 @@ def _snapshot(cfg: Config, db: Database, store: DocStore, memory: MemoryStore, s
             "title": row["title"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+            "mode": row["mode"] if "mode" in row.keys() else "chat",
         }
         for row in db.sessions(50)
     ]
@@ -104,7 +106,33 @@ def _snapshot(cfg: Config, db: Database, store: DocStore, memory: MemoryStore, s
     if session:
         for msg in db.session_messages(session, limit=300):
             if msg["role"] in {"user", "assistant"}:
-                messages.append({"role": msg["role"], "content": msg["content"] or "", "created_at": msg["created_at"]})
+                meta = {}
+                try:
+                    meta = json.loads(msg["meta"] or "{}")
+                except (TypeError, ValueError, IndexError):
+                    meta = {}
+                messages.append(
+                    {
+                        "id": msg["id"],
+                        "role": msg["role"],
+                        "content": msg["content"] or "",
+                        "created_at": msg["created_at"],
+                        "meta": meta if isinstance(meta, dict) else {},
+                    }
+                )
+    session_row = db.session(session) if session else None
+    plan = []
+    mode = "chat"
+    if session_row:
+        try:
+            mode = session_row["mode"] or "chat"
+        except (IndexError, KeyError):
+            mode = "chat"
+        try:
+            value = json.loads(session_row["plan"] or "[]")
+            plan = value if isinstance(value, list) else []
+        except (TypeError, ValueError):
+            plan = []
     return {
         "config": {
             "home": str(cfg.home),
@@ -124,6 +152,8 @@ def _snapshot(cfg: Config, db: Database, store: DocStore, memory: MemoryStore, s
         "drafts": drafts,
         "sessions": sessions,
         "session": session,
+        "mode": mode,
+        "plan": plan,
         "messages": messages,
         "counts": {"docs": db.doc_count(), "memories": memory.count(), "drafts": len(drafts), "sessions": len(sessions)},
     }
@@ -161,10 +191,14 @@ class _Workspace:
         self.db.close()
 
 
-def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> HTTPServer:
+def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
     cfg.ensure_dirs()
     trace: List[Dict[str, str]] = []
-    opened: Dict[str, _Workspace] = {}
+    local = threading.local()
+    opened: Dict[int, _Workspace] = {}
+    opened_lock = threading.Lock()
+    streams: Dict[str, threading.Event] = {}
+    streams_lock = threading.Lock()
 
     def on_tool(name, arguments):
         trace.append(
@@ -177,20 +211,86 @@ def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> HTTPServer:
     def workspace() -> _Workspace:
         """Open the workspace on the thread that calls this.
 
-        SQLite connections belong to the thread that created them, so the UI
-        keeps its own rather than borrowing the CLI's main-thread connection.
+        SQLite connections belong to the thread that created them, so each
+        request thread gets its own workspace. Streaming needs a threaded
+        server so a Stop request can be handled while a reply is arriving.
         """
-        if "ws" not in opened:
-            opened["ws"] = _Workspace(cfg, on_tool)
-        return opened["ws"]
+        ws = getattr(local, "ws", None)
+        if ws is None:
+            ws = _Workspace(cfg, on_tool)
+            local.ws = ws
+            with opened_lock:
+                opened[id(ws)] = ws
+        return ws
+
+    def close_workspace() -> None:
+        ws = getattr(local, "ws", None)
+        if ws is None:
+            return
+        local.ws = None
+        with opened_lock:
+            opened.pop(id(ws), None)
+        try:
+            ws.close()
+        except Exception:
+            pass
+
+    def register_stream(stream_id: str):
+        if not stream_id:
+            return None
+        event = threading.Event()
+        with streams_lock:
+            streams[stream_id] = event
+        return event
+
+    def unregister_stream(stream_id: str) -> None:
+        if not stream_id:
+            return
+        with streams_lock:
+            streams.pop(stream_id, None)
+
+    def cancel_stream(stream_id: str) -> bool:
+        with streams_lock:
+            event = streams.get(stream_id)
+        if event is None:
+            return False
+        event.set()
+        return True
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "EchoUI"
+        protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *args):  # keep the terminal quiet
             pass
 
+        def finish(self) -> None:
+            """Each request thread owns a SQLite connection; close it here."""
+            try:
+                close_workspace()
+            finally:
+                super().finish()
+
         # -- plumbing ------------------------------------------------------
+        def _stream_start(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+
+        def _stream_write(self, payload: dict) -> None:
+            data = (json.dumps(payload, ensure_ascii=False, default=str) + "\n").encode("utf-8")
+            self.wfile.write(("%x\r\n" % len(data)).encode("ascii") + data + b"\r\n")
+            self.wfile.flush()
+
+        def _stream_end(self) -> None:
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
         def _send(self, code: int, payload: dict) -> None:
             body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
             self.send_response(code)
@@ -256,6 +356,26 @@ def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> HTTPServer:
                 except Exception as exc:
                     self._send(400, {"error": str(exc)})
                 return
+            if parsed.path == "/api/sessions":
+                ws = workspace()
+                query = parse_qs(parsed.query).get("q", [""])[0]
+                rows = ws.db.search_sessions(query, 50)
+                self._send(
+                    200,
+                    {
+                        "sessions": [
+                            {
+                                "id": row["id"],
+                                "title": row["title"],
+                                "created_at": row["created_at"],
+                                "updated_at": row["updated_at"],
+                                "mode": row["mode"] if "mode" in row.keys() else "chat",
+                            }
+                            for row in rows
+                        ]
+                    },
+                )
+                return
             if parsed.path == "/api/doc":
                 doc_id = parse_qs(parsed.query).get("id", [""])[0]
                 doc = workspace().store.get(doc_id)
@@ -282,12 +402,93 @@ def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> HTTPServer:
             except Exception as exc:  # a broken request must never kill the server
                 self._send(500, {"error": "%s: %s" % (type(exc).__name__, exc)})
 
+        def _chat_stream(self, ws, data: dict) -> None:
+            session = str(data.get("session") or "").strip()
+            if session and session != ws.agent.session and ws.db.session(session):
+                ws.set_agent(session)
+            rewind = data.get("rewind")
+            if rewind not in (None, ""):
+                try:
+                    ws.db.truncate_from(ws.agent.session, int(rewind))
+                except (TypeError, ValueError):
+                    self._send(400, {"error": "rewind must be a message id."})
+                    return
+                ws.set_agent(ws.agent.session)
+            mode = str(data.get("mode") or "").strip()
+            if mode:
+                ws.agent.set_mode(mode)
+            retry = bool(data.get("retry"))
+            message = str(data.get("message") or "")
+            if not retry:
+                message += build_attachment_context(data.get("attachments"))
+                if not message.strip():
+                    self._send(400, {"error": "Message is required."})
+                    return
+            stream_id = str(data.get("stream_id") or "").strip()
+            cancel_event = register_stream(stream_id)
+            cancelled = (lambda: cancel_event.is_set()) if cancel_event else None
+            try:
+                self._stream_start()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                unregister_stream(stream_id)
+                return
+
+            def emit(kind: str, payload: dict) -> None:
+                if (
+                    cancelled is not None
+                    and cancelled()
+                    and kind not in {"usage", "done", "error"}
+                ):
+                    raise ClientGone()
+                try:
+                    self._stream_write({"type": kind, **(payload or {})})
+                except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                    raise ClientGone() from exc
+
+            try:
+                emit(
+                    "start",
+                    {
+                        "session": ws.agent.session,
+                        "mode": ws.agent.mode,
+                        "plan": ws.agent.plan,
+                        "title": ws.agent.title,
+                    },
+                )
+                if retry:
+                    ws.agent.retry_stream(emit, cancelled=cancelled)
+                else:
+                    ws.agent.chat_stream(message, emit, cancelled=cancelled)
+            except ClientGone:
+                try:
+                    ws.set_agent(ws.agent.session)
+                except Exception:
+                    pass
+            except (DocError, LLMError, SocialError, ValueError) as exc:
+                try:
+                    emit("error", {"message": str(exc)})
+                except ClientGone:
+                    pass
+            except Exception as exc:  # keep streaming failures inside the stream
+                try:
+                    emit("error", {"message": "%s: %s" % (type(exc).__name__, exc)})
+                except ClientGone:
+                    pass
+            finally:
+                unregister_stream(stream_id)
+                self._stream_end()
+                self.close_connection = True
+
         def _post_route(self, path: str, data: dict) -> None:
             if path not in {
                 "/api/chat",
+                "/api/chat/stream",
+                "/api/chat/stop",
                 "/api/chat/new",
                 "/api/chat/select",
                 "/api/chat/delete",
+                "/api/chat/rename",
+                "/api/chat/mode",
                 "/api/ask",
                 "/api/search",
                 "/api/doc/save",
@@ -305,19 +506,30 @@ def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> HTTPServer:
                 "/api/browser/click",
                 "/api/browser/fill",
                 "/api/browser/press",
+                "/api/browser/screenshot",
             }:
                 self._send(404, {"error": "Not found."})
                 return
             ws = workspace()
+            if path == "/api/chat/stop":
+                stream_id = str(data.get("stream") or "").strip()
+                self._send(200, {"stopped": cancel_stream(stream_id), "stream": stream_id})
+                return
+            if path == "/api/chat/stream":
+                self._chat_stream(ws, data)
+                return
             if path == "/api/chat":
                 trace.clear()
                 session = str(data.get("session") or "").strip()
                 if session and session != ws.agent.session and ws.db.session(session):
                     ws.set_agent(session)
+                mode = str(data.get("mode") or "").strip()
+                if mode:
+                    ws.agent.set_mode(mode)
                 message = str(data.get("message") or "")
                 message += build_attachment_context(data.get("attachments"))
                 answer = ws.agent.chat(message)
-                self._send(200, {"answer": answer, "trace": list(trace), "session": ws.agent.session, "title": ws.agent.title})
+                self._send(200, {"answer": answer, "trace": list(trace), "session": ws.agent.session, "title": ws.agent.title, "mode": ws.agent.mode, "plan": ws.agent.plan})
                 return
             if path == "/api/chat/new":
                 agent = ws.new_agent()
@@ -329,8 +541,33 @@ def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> HTTPServer:
                     self._send(404, {"error": "No session %r." % session})
                     return
                 agent = ws.set_agent(session)
-                msgs = [{"role": m["role"], "content": m["content"] or "", "created_at": m["created_at"]} for m in ws.db.session_messages(session, limit=300) if m["role"] in {"user", "assistant"}]
-                self._send(200, {"session": agent.session, "title": agent.title, "messages": msgs})
+                msgs = []
+                for m in ws.db.session_messages(session, limit=300):
+                    if m["role"] not in {"user", "assistant"}:
+                        continue
+                    try:
+                        meta = json.loads(m["meta"] or "{}")
+                    except (TypeError, ValueError, IndexError):
+                        meta = {}
+                    msgs.append(
+                        {
+                            "id": m["id"],
+                            "role": m["role"],
+                            "content": m["content"] or "",
+                            "created_at": m["created_at"],
+                            "meta": meta if isinstance(meta, dict) else {},
+                        }
+                    )
+                self._send(
+                    200,
+                    {
+                        "session": agent.session,
+                        "title": agent.title,
+                        "mode": agent.mode,
+                        "plan": agent.plan,
+                        "messages": msgs,
+                    },
+                )
                 return
             if path == "/api/chat/delete":
                 session = str(data.get("session") or "").strip()
@@ -340,6 +577,26 @@ def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> HTTPServer:
                 if ws.agent.session == session:
                     ws.set_agent()
                 self._send(200, {"deleted": session, "session": ws.agent.session})
+                return
+            if path == "/api/chat/rename":
+                session = str(data.get("session") or "").strip()
+                title = str(data.get("title") or "").strip()
+                if not session or not title:
+                    self._send(400, {"error": "session and title are required."})
+                    return
+                if not ws.db.rename_session(session, title):
+                    self._send(404, {"error": "No session %r." % session})
+                    return
+                if ws.agent.session == session:
+                    ws.agent.title = title[:120]
+                self._send(200, {"session": session, "title": title[:120]})
+                return
+            if path == "/api/chat/mode":
+                session = str(data.get("session") or "").strip()
+                if session and session != ws.agent.session and ws.db.session(session):
+                    ws.set_agent(session)
+                mode = ws.agent.set_mode(str(data.get("mode") or "chat"))
+                self._send(200, {"session": ws.agent.session, "mode": mode})
                 return
             if path == "/api/ask":
                 ws.store.sync()
@@ -486,23 +743,32 @@ def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> HTTPServer:
                         self._send(200, bs.fill(str(data.get("ref") or ""), str(data.get("text") or ""), submit=bool(data.get("submit"))))
                     elif path == "/api/browser/press":
                         self._send(200, bs.press(str(data.get("key") or "")))
+                    elif path == "/api/browser/screenshot":
+                        self._send(200, bs.screenshot_data())
                     else:
                         self._send(404, {"error": "Not found."})
                 except BrowserError as exc:
                     self._send(400, {"error": str(exc)})
                 return
 
-    class Server(HTTPServer):
-        """Open the workspace before serving and close it on the same thread."""
+    class Server(ThreadingHTTPServer):
+        """Concurrent request handling so Stop can arrive during a stream."""
+
+        daemon_threads = True
+        allow_reuse_address = True
 
         def serve_forever(self, poll_interval: float = 0.5) -> None:
-            workspace()
             try:
                 super().serve_forever(poll_interval)
             finally:
-                ws = opened.pop("ws", None)
-                if ws is not None:
-                    ws.close()
+                with opened_lock:
+                    remaining = list(opened.values())
+                    opened.clear()
+                for ws in remaining:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
 
     httpd = Server((host, port), Handler)
     httpd.echo_config = cfg  # handy for callers and tests

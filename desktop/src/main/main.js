@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, ipcMain, Menu, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, Notification, shell } = require('electron');
 const path = require('node:path');
 const backend = require('./backend');
 const { readAttachments } = require('./attachments');
@@ -10,6 +10,7 @@ let mainWindow = null;
 let backendProcess = null;
 let backendPromise = null;
 const logLines = [];
+const streamControllers = new Map();
 
 function log(entry) {
   const text = `[${new Date().toISOString()}] ${entry.level}: ${entry.text}`;
@@ -62,6 +63,9 @@ function createWindow() {
   Menu.setApplicationMenu(
     Menu.buildFromTemplate(buildMenu({ dispatch, openExternal: (url) => shell.openExternal(url) }))
   );
+  mainWindow.on('focus', () => {
+    if (app.dock) app.dock.setBadge('');
+  });
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -86,6 +90,47 @@ function registerIpc() {
   ipcMain.handle('echo:api', async (_event, apiPath, body) => {
     const { baseUrl } = await ensureBackend();
     return backend.apiRequest(baseUrl, apiPath, body);
+  });
+
+  ipcMain.handle('echo:api-stream', async (event, id, apiPath, body) => {
+    const { baseUrl } = await ensureBackend();
+    const controller = new AbortController();
+    streamControllers.set(id, controller);
+    const send = (payload) => {
+      if (!event.sender.isDestroyed()) {
+        event.sender.send('echo:stream-event', { id, payload });
+      }
+    };
+    try {
+      return await backend.streamRequest(baseUrl, apiPath, body, send, controller.signal);
+    } catch (error) {
+      if (error.name === 'AbortError') {
+        send({ type: 'cancelled' });
+        return { ok: false, cancelled: true };
+      }
+      send({ type: 'error', message: error.message || String(error) });
+      return { ok: false, error: error.message || String(error) };
+    } finally {
+      streamControllers.delete(id);
+    }
+  });
+
+  ipcMain.on('echo:api-stream-cancel', (_event, id) => {
+    streamControllers.get(id)?.abort();
+  });
+
+  ipcMain.handle('echo:notify', (_event, payload = {}) => {
+    if (!Notification.isSupported()) return false;
+    new Notification({
+      title: String(payload.title || 'Echo'),
+      body: String(payload.body || ''),
+    }).show();
+    return true;
+  });
+
+  ipcMain.handle('echo:badge', (_event, value) => {
+    if (app.dock) app.dock.setBadge(value ? String(value) : '');
+    return true;
   });
 
   ipcMain.handle('echo:pick-files', async () => {

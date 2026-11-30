@@ -140,6 +140,64 @@ async function apiRequest(baseUrl, apiPath, body) {
   return { ok: response.ok, status: response.status, data };
 }
 
+/** Parse newline-delimited JSON without assuming chunk boundaries. */
+function createNdjsonParser(onEvent) {
+  let buffer = '';
+  return (chunk, flush = false) => {
+    buffer += chunk;
+    let index;
+    while ((index = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, index).trim();
+      buffer = buffer.slice(index + 1);
+      if (!line) continue;
+      try {
+        onEvent(JSON.parse(line));
+      } catch (_) {
+        // A malformed line should not kill an otherwise healthy stream.
+      }
+    }
+    if (flush && buffer.trim()) {
+      try {
+        onEvent(JSON.parse(buffer.trim()));
+      } catch (_) {
+        // Ignore a truncated final line.
+      }
+      buffer = '';
+    }
+  };
+}
+
+async function streamRequest(baseUrl, apiPath, body, onEvent, signal) {
+  if (!apiPath || !apiPath.startsWith('/api/')) {
+    throw new Error('Invalid API path.');
+  }
+  const response = await fetch(`${baseUrl}${apiPath}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+    signal,
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    onEvent({ type: 'error', message: data.error || `Request failed (${response.status})` });
+    return { ok: false, status: response.status, data };
+  }
+  if (!response.body) {
+    onEvent({ type: 'error', message: 'The backend returned an empty stream.' });
+    return { ok: false, status: response.status, data: {} };
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const parse = createNdjsonParser(onEvent);
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    parse(decoder.decode(value, { stream: true }));
+  }
+  parse(decoder.decode(), true);
+  return { ok: true, status: response.status };
+}
+
 function readEnvFile(envPath) {
   const values = {};
   if (!fs.existsSync(envPath)) return values;
@@ -229,4 +287,6 @@ module.exports = {
   saveSetup,
   startBackend,
   stopBackend,
+  streamRequest,
+  createNdjsonParser,
 };

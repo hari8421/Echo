@@ -155,6 +155,28 @@ TOOL_SPECS = [
     ),
     _tool("list_outbox", "List social drafts in the outbox with their status.", {}),
     _tool(
+        "update_plan",
+        "Create or update the visible task plan shown in the UI. Use for work with three or more steps, and keep statuses current as you progress.",
+        {
+            "steps": {
+                "type": "array",
+                "description": "Ordered plan steps",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string", "description": "Short imperative step"},
+                        "status": {
+                            "type": "string",
+                            "enum": ["pending", "in_progress", "done"],
+                        },
+                    },
+                    "required": ["title"],
+                },
+            }
+        },
+        ["steps"],
+    ),
+    _tool(
         "browser_start",
         "Start a local browser automation session (Playwright). Use before browser actions. Set headless=false to watch/intervene.",
         {

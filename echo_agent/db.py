@@ -92,7 +92,24 @@ class Database:
             self.conn = connect(self.path)
             self.conn.executescript(SCHEMA)
             self.conn.commit()
+        self._migrate()
         self.fts = self._init_fts()
+        self.conn.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after the first release without losing data."""
+        message_columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(messages)")
+        }
+        if "meta" not in message_columns:
+            self.conn.execute("ALTER TABLE messages ADD COLUMN meta TEXT NOT NULL DEFAULT ''")
+        session_columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(sessions)")
+        }
+        if "mode" not in session_columns:
+            self.conn.execute("ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'chat'")
+        if "plan" not in session_columns:
+            self.conn.execute("ALTER TABLE sessions ADD COLUMN plan TEXT NOT NULL DEFAULT ''")
         self.conn.commit()
 
     def _quarantine(self) -> None:
@@ -320,16 +337,52 @@ class Database:
         return int(row["n"]) if row else 0
 
     # -- sessions/transcript -----------------------------------------------
-    def upsert_session(self, session: str, title: str, created_at: str, updated_at: str) -> None:
+    def upsert_session(
+        self,
+        session: str,
+        title: str,
+        created_at: str,
+        updated_at: str,
+        mode: str = "chat",
+    ) -> None:
         self.conn.execute(
             """
-            INSERT INTO sessions (id, title, created_at, updated_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO sessions (id, title, created_at, updated_at, mode)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET title=excluded.title, updated_at=excluded.updated_at
             """,
-            (session, title, created_at, updated_at),
+            (session, title, created_at, updated_at, mode),
         )
         self.conn.commit()
+
+    def rename_session(self, session: str, title: str) -> bool:
+        cur = self.conn.execute(
+            "UPDATE sessions SET title=?, updated_at=? WHERE id=?",
+            (title, datetime.now().astimezone().isoformat(timespec="seconds"), session),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def set_session_mode(self, session: str, mode: str) -> bool:
+        cur = self.conn.execute("UPDATE sessions SET mode=? WHERE id=?", (mode, session))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def set_session_plan(self, session: str, plan_json: str) -> None:
+        self.conn.execute("UPDATE sessions SET plan=? WHERE id=?", (plan_json, session))
+        self.conn.commit()
+
+    def search_sessions(self, query: str = "", limit: int = 50) -> List[sqlite3.Row]:
+        needle = (query or "").strip()
+        if needle:
+            return list(
+                self.conn.execute(
+                    "SELECT * FROM sessions WHERE lower(title) LIKE ? "
+                    "ORDER BY updated_at DESC, created_at DESC LIMIT ?",
+                    ("%" + needle.lower() + "%", max(1, limit)),
+                ).fetchall()
+            )
+        return self.sessions(limit)
 
     def session(self, session: str) -> Optional[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM sessions WHERE id=?", (session,)).fetchone()
@@ -358,12 +411,35 @@ class Database:
         self.conn.commit()
         return cur.rowcount > 0
 
-    def add_message(self, session: str, role: str, content: str, created_at: str) -> None:
-        self.conn.execute(
-            "INSERT INTO messages (session, role, content, created_at) VALUES (?, ?, ?, ?)",
-            (session, role, content, created_at),
+    def add_message(
+        self, session: str, role: str, content: str, created_at: str, meta: str = ""
+    ) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO messages (session, role, content, created_at, meta) VALUES (?, ?, ?, ?, ?)",
+            (session, role, content, created_at, meta),
         )
         self.conn.commit()
+        return int(cur.lastrowid)
+
+    def truncate_from(self, session: str, message_id: int) -> int:
+        """Delete a message and everything after it so a turn can be rewritten."""
+        cur = self.conn.execute(
+            "DELETE FROM messages WHERE session=? AND id>=?", (session, int(message_id))
+        )
+        self.conn.commit()
+        return int(cur.rowcount)
+
+    def delete_last_assistant(self, session: str) -> bool:
+        """Remove the final assistant reply so it can be regenerated."""
+        row = self.conn.execute(
+            "SELECT id, role FROM messages WHERE session=? ORDER BY id DESC LIMIT 1",
+            (session,),
+        ).fetchone()
+        if row is None or row["role"] != "assistant":
+            return False
+        self.conn.execute("DELETE FROM messages WHERE id=?", (row["id"],))
+        self.conn.commit()
+        return True
 
     def close(self) -> None:
         self.conn.close()

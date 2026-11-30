@@ -261,6 +261,16 @@ class BrowserSession:
         page.screenshot(path=str(out), full_page=False)
         return {"path": str(out.resolve()), "url": page.url}
 
+    def screenshot_data(self) -> Dict[str, Any]:
+        """Return a small PNG data URL so the native UI can show a live view."""
+        page = self._page()
+        raw = page.screenshot(type="png", full_page=False)
+        return {
+            "data_url": "data:image/png;base64," + base64.b64encode(raw).decode("ascii"),
+            "url": page.url,
+            "title": page.title() if not page.is_closed() else "",
+        }
+
     def eval_js(self, script: str) -> Dict[str, Any]:
         page = self._page()
         script = (script or "").strip()

@@ -44,6 +44,12 @@ function buildMenu({ dispatch } = {}) {
     {
       label: 'View',
       submenu: [
+        { label: 'Command palette', accelerator: 'CmdOrCtrl+K', click: send('palette') },
+        { label: 'Keyboard shortcuts', accelerator: 'CmdOrCtrl+/', click: send('shortcuts') },
+        { type: 'separator' },
+        { label: 'Toggle theme', accelerator: 'CmdOrCtrl+Shift+L', click: send('toggle-theme') },
+        { label: 'Focus mode', accelerator: 'CmdOrCtrl+Shift+F', click: send('toggle-focus') },
+        { type: 'separator' },
         ...tabs.map(([tab, label, accelerator]) => ({
           label,
           accelerator,
