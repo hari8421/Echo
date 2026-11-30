@@ -72,8 +72,7 @@
         </select>
       </label>
       <label>Model
-        <input id="setup-model" list="setup-model-list" placeholder="Choose a loaded model" autocomplete="off">
-        <datalist id="setup-model-list"></datalist>
+        <select id="setup-model"><option value="">Choose a model</option></select>
       </label>
       <label class="wide">Endpoint
         <input id="setup-base-url" type="text" spellcheck="false">
@@ -135,7 +134,7 @@
           <div class="meter-track"><span id="context-fill" class="meter-fill"></span></div>
           <span id="context-label">context 0%</span>
         </div>
-        <span id="model-pill" class="pill">model</span>
+        <select id="model-switch" class="pill-select" title="Switch model" aria-label="Switch model"></select>
         <button id="palette-btn" class="icon-btn" title="Command palette (⌘K)"><svg><use href="#i-command"></use></svg></button>
         <button id="theme-btn" class="icon-btn" title="Toggle theme"><svg><use href="#i-moon"></use></svg></button>
         <button id="refresh" class="icon-btn" title="Refresh"><svg><use href="#i-refresh"></use></svg></button>
@@ -277,7 +276,7 @@
             <p class="muted">Saved to <code id="settings-home">~/.echo/.env</code>. API keys are not shown back after saving.</p>
             <div class="form-grid">
               <label>Provider<select id="cfg-provider"><option value="ollama">Ollama</option><option value="openai">LM Studio / OpenAI-compatible</option></select></label>
-              <label>Model<input id="cfg-model" list="cfg-model-list" autocomplete="off"><datalist id="cfg-model-list"></datalist></label>
+              <label>Model<select id="cfg-model"><option value="">Choose a model</option></select></label>
               <label class="wide">Base URL<input id="cfg-base-url" type="text" spellcheck="false"></label>
               <label>API key<input id="cfg-api-key" type="password" placeholder="Leave blank to keep unchanged"></label>
               <label>Embedding model<input id="cfg-embed" type="text" placeholder="Optional"></label>

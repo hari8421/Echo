@@ -262,6 +262,12 @@ label input, label select, label textarea { margin-top: 6px; font-weight: 400; c
   padding: 5px 10px; border-radius: 999px; background: var(--panel); border: 1px solid var(--edge);
   color: var(--muted); font: 11px var(--mono);
 }
+.pill-select {
+  width: auto; max-width: 260px; padding: 5px 9px; border-radius: 999px;
+  background: var(--panel); border: 1px solid var(--edge); color: var(--text);
+  font: 11px var(--mono); cursor: pointer;
+}
+.pill-select:hover { border-color: var(--accent-deep); }
 .context-meter { display: flex; flex-direction: column; gap: 4px; width: 92px; }
 .meter-track { height: 4px; border-radius: 999px; background: var(--edge-soft); overflow: hidden; }
 .meter-fill { display: block; height: 100%; width: 0; border-radius: inherit; background: linear-gradient(90deg, var(--good), var(--accent)); transition: width .35s ease, background .2s; }

@@ -777,7 +777,7 @@
   function renderSettings() {
     const cfg = state.config || {};
     $('cfg-provider').value = cfg.provider || 'openai';
-    $('cfg-model').value = cfg.model || '';
+    setSelectValue('cfg-model', cfg.model || '');
     $('cfg-base-url').value = cfg.base_url || '';
     $('cfg-embed').value = cfg.embed_model || '';
     $('cfg-temperature').value = cfg.temperature ?? 0.3;
@@ -791,7 +791,8 @@
     $('cfg-system-prompt').value = cfg.system_prompt || '';
     $('cfg-home').textContent = cfg.home || appInfo.home;
     $('settings-home').textContent = `${cfg.home || appInfo.home}/.env`;
-    $('model-pill').textContent = cfg.model ? `model: ${cfg.model}` : 'no model selected';
+    setSelectValue('model-switch', cfg.model || '');
+    $('model-switch').title = cfg.model ? `Switch model · ${cfg.model}` : 'Choose a model';
     $('workspace-path').textContent = cfg.home || appInfo.home;
   }
 
@@ -1438,11 +1439,12 @@
   async function fetchModels() {
     const data = await api('/api/models');
     const models = data.models || [];
-    fillModelDatalist('cfg-model-list', models);
+    fillModelSelect('cfg-model', models, (state.config || {}).model || $('cfg-model').value);
+    fillModelSelect('model-switch', models, data.model || (state.config || {}).model || '');
+    $('model-switch').title = data.model ? `Switch model · ${data.model}` : 'Choose a model';
     if (!data.model_present && data.model) {
       banner(`Model ${data.model} is not loaded in ${data.provider}. Pick one from the model list in Settings.`, 'bad');
     }
-    $('model-pill').textContent = `model: ${data.model}`;
     return data;
   }
 
@@ -1450,7 +1452,7 @@
     try {
       await fetchModels();
     } catch (_) {
-      $('model-pill').textContent = 'model unavailable';
+      $('model-switch').title = 'Model list unavailable';
     }
   }
 
@@ -1514,10 +1516,43 @@
     banner('Refreshed.');
   }
 
-  function fillModelDatalist(id, models) {
-    const list = $(id);
-    clear(list);
-    for (const name of models) list.append(el('option', '', name));
+  function fillModelSelect(id, models, current = '') {
+    const select = $(id);
+    clear(select);
+    const placeholder = el('option', '', 'Choose a model');
+    placeholder.value = '';
+    select.append(placeholder);
+    const values = [...(models || [])];
+    if (current && !values.includes(current)) values.unshift(current);
+    for (const name of values) {
+      const option = el('option', '', name);
+      option.value = name;
+      if (name === current) option.selected = true;
+      select.append(option);
+    }
+    select.value = current || '';
+  }
+
+  function setSelectValue(id, value) {
+    const select = $(id);
+    if (value && ![...select.options].some((option) => option.value === value)) {
+      const option = el('option', '', value);
+      option.value = value;
+      select.append(option);
+    }
+    select.value = value || '';
+  }
+
+  async function switchModel(model) {
+    const chosen = String(model || '').trim();
+    if (!chosen || chosen === (state.config || {}).model) return;
+    await api('/api/config', { model: chosen });
+    state.config = { ...(state.config || {}), model: chosen };
+    setSelectValue('cfg-model', chosen);
+    setSelectValue('model-switch', chosen);
+    $('model-switch').title = `Switch model · ${chosen}`;
+    if (tab === 'settings') renderSettings();
+    banner(`Model switched to ${chosen}.`);
   }
 
   // -- Theme, focus and sidebar -------------------------------------------
@@ -1714,10 +1749,9 @@
       const setup = await bridge.setupInfo();
       const models = setup.lmStudio.models || [];
       if (!$('setup-base-url').value.trim()) $('setup-base-url').value = setup.lmStudio.baseUrl;
-      fillModelDatalist('setup-model-list', models);
+      fillModelSelect('setup-model', models, $('setup-model').value || models[0] || '');
       $('setup-detected').classList.toggle('off', !models.length);
       if (models.length) {
-        if (!$('setup-model').value.trim()) $('setup-model').value = models[0];
         $('setup-detected').textContent = `LM Studio detected · ${models.length} model${models.length === 1 ? '' : 's'} available.`;
       } else {
         $('setup-detected').textContent = 'LM Studio was not detected on port 1234. Start it, then refresh — or enter another endpoint below.';
@@ -1781,6 +1815,15 @@
       });
       await startApp();
     }, 'Cannot save connection'));
+
+    $('model-switch').addEventListener('change', () => attempt(async () => {
+      try {
+        await switchModel($('model-switch').value);
+      } catch (error) {
+        setSelectValue('model-switch', (state.config || {}).model || '');
+        throw error;
+      }
+    }, 'Cannot switch model'));
 
     $('new-chat').addEventListener('click', () => attempt(newChat, 'Cannot create chat'));
     $('delete-chat').addEventListener('click', () => attempt(deleteChat, 'Cannot delete chat'));
