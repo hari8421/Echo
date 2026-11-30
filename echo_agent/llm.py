@@ -373,6 +373,9 @@ class LLM:
             "messages": [self._to_openai(message) for message in messages],
             "temperature": self.cfg.temperature,
             "stream": True,
+            # LM Studio and other OpenAI-compatible servers only send token
+            # accounting in the final SSE chunk when this is requested.
+            "stream_options": {"include_usage": True},
         }
         if tools:
             payload["tools"] = tools
