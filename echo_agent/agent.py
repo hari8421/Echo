@@ -226,6 +226,7 @@ class Agent:
         self.last_usage: dict = {}
         self.last_context: dict = {}
         self.last_trace: List[dict] = []
+        self.last_reasoning: str = ""
         self._cancelled = None
 
         row = self.db.session(self.session)
@@ -333,6 +334,7 @@ class Agent:
             "mode": self.mode,
             "plan": self.plan,
             "status": status,
+            "reasoning": self.last_reasoning,
         }
 
     def _persist_answer(self, answer: str, trace: List[dict], status: str = "done") -> None:
@@ -342,6 +344,7 @@ class Agent:
             "context": self.last_context,
             "mode": self.mode,
             "status": status,
+            "reasoning": self.last_reasoning,
         }
         self.history.append({"role": "assistant", "content": answer})
         self.db.add_message(
@@ -410,6 +413,8 @@ class Agent:
         self.last_usage = {}
         self.last_context = {}
         self.last_trace = []
+        self.last_reasoning = ""
+        turn_reasoning: List[str] = []
         trace: List[dict] = []
         turn_text: List[str] = []
         seen_calls: Dict[str, int] = {}
@@ -441,12 +446,19 @@ class Agent:
                         self._check_cancel()
                         if kind == "token":
                             turn_text.append(str(value))
+                        if kind == "reasoning":
+                            turn_reasoning.append(str(value))
+                            self.last_reasoning = "".join(turn_reasoning)
                         self._emit(emit, kind, {"text": str(value)})
 
                     response = self.llm.stream_chat(messages, tools=tools, emit=on_event)
                 else:
                     response = self.llm.chat(messages, tools=tools)
-                    if emit and response.get("content"):
+                if response.get("reasoning") and not turn_reasoning:
+                    turn_reasoning.append(str(response["reasoning"]))
+                    self.last_reasoning = "".join(turn_reasoning)
+                if response.get("content"):
+                    if emit and not hasattr(self.llm, "stream_chat"):
                         self._check_cancel()
                         turn_text.append(str(response["content"]))
                         self._emit(emit, "token", {"text": str(response["content"])})

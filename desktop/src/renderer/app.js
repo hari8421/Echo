@@ -461,10 +461,11 @@
 
   // -- Messages ------------------------------------------------------------
 
-  function reasoningBlock(text) {
-    const details = el('details', 'thinking-block');
-    details.append(el('summary', '', `Reasoning · ${String(text).length.toLocaleString()} chars`));
-    details.append(el('div', '', text));
+  function reasoningBlock(text, live = false) {
+    const details = el('details', `thinking-block${live ? ' live' : ''}`);
+    details.open = live;
+    details.append(el('summary', '', `${live ? 'Thinking' : 'Reasoning'} · ${String(text || '').length.toLocaleString()} chars${live ? ' · streaming' : ''}`));
+    details.append(el('div', '', text || ''));
     return details;
   }
 
@@ -635,6 +636,7 @@
         trace: meta.trace || [],
         usage: meta.usage || {},
         status: meta.status || '',
+        reasoning: meta.reasoning || '',
         isLast: lastAssistant,
       }));
     });
@@ -1101,7 +1103,7 @@
     if (!stream || stream.finalized) return;
     const bubble = stream.node._bubble;
     bubble.replaceChildren();
-    if (stream.reasoning) bubble.append(reasoningBlock(stream.reasoning));
+    if (stream.reasoning) bubble.append(reasoningBlock(stream.reasoning, !stream.done));
     bubble.append(renderMarkdown(stream.content || ''));
     const traceBox = stream.node._traceBox;
     clear(traceBox);
@@ -1136,10 +1138,12 @@
         break;
       case 'token':
         stream.content += event.text || '';
+        if (stream.reasoning) setStreamStatus('Writing…');
         scheduleDraft(stream);
         break;
       case 'reasoning':
         stream.reasoning += event.text || '';
+        setStreamStatus(`Thinking · ${stream.reasoning.length.toLocaleString()} chars`);
         scheduleDraft(stream);
         break;
       case 'tool_start':
@@ -1181,6 +1185,7 @@
         stream.done = true;
         stream.answer = event.answer || stream.content;
         stream.content = event.answer || stream.content;
+        stream.reasoning = event.reasoning || stream.reasoning;
         stream.trace = Array.isArray(event.trace) ? event.trace : stream.trace;
         stream.status = event.status || 'done';
         state.session = event.session || state.session;
@@ -1453,12 +1458,23 @@
     return data;
   }
 
-  async function loadModels() {
-    try {
-      await fetchModels();
-    } catch (_) {
-      for (const id of ['model-switch', 'chat-model']) $(id).title = 'Model list unavailable';
+  async function loadModels(retries = 2) {
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        await fetchModels();
+        return true;
+      } catch (_) {
+        if (attempt === retries) {
+          for (const id of ['model-switch', 'chat-model']) {
+            setSelectValue(id, (state.config || {}).model || '');
+            $(id).title = 'Model list unavailable — click to retry';
+          }
+          return false;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+      }
     }
+    return false;
   }
 
   async function saveConfig() {
@@ -1833,7 +1849,18 @@
       }, 'Cannot switch model'));
     }
 
-    $('new-chat').addEventListener('click', () => attempt(newChat, 'Cannot create chat'));
+    for (const id of ['new-chat', 'new-chat-top']) {
+      $(id).addEventListener('click', () => attempt(newChat, 'Cannot create chat'));
+    }
+    $('models-refresh').addEventListener('click', () => attempt(async () => {
+      if (await loadModels(0)) banner('Model list refreshed.');
+      else throw new Error('The model endpoint is unreachable.');
+    }, 'Cannot refresh models'));
+    for (const id of ['model-switch', 'chat-model']) {
+      $(id).addEventListener('click', () => {
+        if ($(id).options.length <= 2) attempt(loadModels(0), 'Cannot load models');
+      });
+    }
     $('delete-chat').addEventListener('click', () => attempt(deleteChat, 'Cannot delete chat'));
     $('rename-chat').addEventListener('click', () => attempt(renameChat, 'Cannot rename chat'));
     $('refresh').addEventListener('click', () => attempt(refreshAll, 'Cannot refresh'));

@@ -262,8 +262,9 @@ label input, label select, label textarea { margin-top: 6px; font-weight: 400; c
   padding: 5px 10px; border-radius: 999px; background: var(--panel); border: 1px solid var(--edge);
   color: var(--muted); font: 11px var(--mono);
 }
+.top-actions .btn.sm { white-space: nowrap; }
 .pill-select {
-  width: auto; max-width: 260px; padding: 5px 9px; border-radius: 999px;
+  width: auto; max-width: 300px; padding: 5px 9px; border-radius: 999px;
   background: var(--panel); border: 1px solid var(--edge); color: var(--text);
   font: 11px var(--mono); cursor: pointer;
 }
@@ -386,7 +387,8 @@ label input, label select, label textarea { margin-top: 6px; font-weight: 400; c
 .markdown pre { margin: 0; padding: 12px 14px; overflow-x: auto; }
 .markdown pre code { font: 12px/1.65 var(--mono); color: var(--text-soft); white-space: pre; }
 .markdown .thinking-block { margin: 0 0 10px; border: 1px dashed var(--edge); border-radius: 9px; background: var(--panel-2); }
-.markdown .thinking-block summary { cursor: pointer; padding: 6px 10px; font-size: 11px; color: var(--muted); }
+.markdown .thinking-block.live { border-color: color-mix(in srgb, var(--accent) 45%, var(--edge)); }
+.markdown .thinking-block.live summary { color: var(--accent); }
 .markdown .thinking-block div { padding: 0 12px 10px; color: var(--faint); font-size: 12px; white-space: pre-wrap; }
 .markdown .tok-comment { color: var(--faint); font-style: italic; }
 .markdown .tok-string { color: var(--good); }

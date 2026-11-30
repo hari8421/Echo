@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -127,6 +128,28 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(len(llm.calls), 5)
         self.assertEqual(llm.calls[-1]["tools"], [])
         self.assertIn("Stop using tools now", llm.calls[-1]["messages"][-1]["content"])
+
+    def test_reasoning_is_streamed_and_persisted(self):
+        class ReasoningLLM:
+            def chat(self, messages, tools=None):
+                return {"content": "answer", "reasoning": "because", "tool_calls": []}
+
+            def stream_chat(self, messages, tools=None, emit=None):
+                if emit:
+                    emit("reasoning", "let me think")
+                    emit("token", "answer")
+                return {"content": "answer", "reasoning": "let me think", "tool_calls": []}
+
+        agent = Agent(self.cfg, self.db, self.store, self.memory, llm=ReasoningLLM())
+        events = []
+        agent.chat_stream("question", lambda kind, payload: events.append((kind, payload)))
+
+        self.assertIn(("reasoning", {"text": "let me think"}), events)
+        done = [payload for kind, payload in events if kind == "done"][-1]
+        self.assertEqual(done["reasoning"], "let me think")
+        rows = self.db.session_messages(agent.session, limit=10)
+        meta = json.loads(rows[-1]["meta"] or "{}")
+        self.assertEqual(meta["reasoning"], "let me think")
 
     def test_tool_errors_are_reported_to_model(self):
         runner = ToolRunner(self.cfg, self.db, self.store, self.memory, FakeLLM())
