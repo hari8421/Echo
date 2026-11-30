@@ -791,8 +791,10 @@
     $('cfg-system-prompt').value = cfg.system_prompt || '';
     $('cfg-home').textContent = cfg.home || appInfo.home;
     $('settings-home').textContent = `${cfg.home || appInfo.home}/.env`;
-    setSelectValue('model-switch', cfg.model || '');
-    $('model-switch').title = cfg.model ? `Switch model · ${cfg.model}` : 'Choose a model';
+    for (const id of ['model-switch', 'chat-model']) {
+      setSelectValue(id, cfg.model || '');
+      $(id).title = cfg.model ? `Switch model · ${cfg.model}` : 'Choose a model';
+    }
     $('workspace-path').textContent = cfg.home || appInfo.home;
   }
 
@@ -1440,8 +1442,11 @@
     const data = await api('/api/models');
     const models = data.models || [];
     fillModelSelect('cfg-model', models, (state.config || {}).model || $('cfg-model').value);
-    fillModelSelect('model-switch', models, data.model || (state.config || {}).model || '');
-    $('model-switch').title = data.model ? `Switch model · ${data.model}` : 'Choose a model';
+    const current = data.model || (state.config || {}).model || '';
+    for (const id of ['model-switch', 'chat-model']) {
+      fillModelSelect(id, models, current);
+      $(id).title = current ? `Switch model · ${current}` : 'Choose a model';
+    }
     if (!data.model_present && data.model) {
       banner(`Model ${data.model} is not loaded in ${data.provider}. Pick one from the model list in Settings.`, 'bad');
     }
@@ -1452,7 +1457,7 @@
     try {
       await fetchModels();
     } catch (_) {
-      $('model-switch').title = 'Model list unavailable';
+      for (const id of ['model-switch', 'chat-model']) $(id).title = 'Model list unavailable';
     }
   }
 
@@ -1548,9 +1553,8 @@
     if (!chosen || chosen === (state.config || {}).model) return;
     await api('/api/config', { model: chosen });
     state.config = { ...(state.config || {}), model: chosen };
-    setSelectValue('cfg-model', chosen);
-    setSelectValue('model-switch', chosen);
-    $('model-switch').title = `Switch model · ${chosen}`;
+    for (const id of ['cfg-model', 'model-switch', 'chat-model']) setSelectValue(id, chosen);
+    for (const id of ['model-switch', 'chat-model']) $(id).title = `Switch model · ${chosen}`;
     if (tab === 'settings') renderSettings();
     banner(`Model switched to ${chosen}.`);
   }
@@ -1816,14 +1820,18 @@
       await startApp();
     }, 'Cannot save connection'));
 
-    $('model-switch').addEventListener('change', () => attempt(async () => {
-      try {
-        await switchModel($('model-switch').value);
-      } catch (error) {
-        setSelectValue('model-switch', (state.config || {}).model || '');
-        throw error;
-      }
-    }, 'Cannot switch model'));
+    for (const id of ['model-switch', 'chat-model']) {
+      $(id).addEventListener('change', () => attempt(async () => {
+        try {
+          await switchModel($(id).value);
+        } catch (error) {
+          for (const target of ['cfg-model', 'model-switch', 'chat-model']) {
+            setSelectValue(target, (state.config || {}).model || '');
+          }
+          throw error;
+        }
+      }, 'Cannot switch model'));
+    }
 
     $('new-chat').addEventListener('click', () => attempt(newChat, 'Cannot create chat'));
     $('delete-chat').addEventListener('click', () => attempt(deleteChat, 'Cannot delete chat'));

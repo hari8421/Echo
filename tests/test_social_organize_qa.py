@@ -134,7 +134,7 @@ class ResearchParsingTests(unittest.TestCase):
 
     def test_web_search_falls_back_to_duckduckgo(self):
         ddg_markup = (
-            '<a class="result__a" href="https://example.com/fallback">Fallback page</a>'
+            '<a class="result__a" href="https://example.com/fallback">Fallback page about query</a>'
             '<a class="result__snippet">Fallback snippet</a>'
         )
 

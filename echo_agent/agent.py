@@ -36,6 +36,8 @@ MODE_INSTRUCTIONS = {
     "research": (
         "Mode: RESEARCH. Gather evidence with web_search and fetch_url, prefer "
         "primary sources, and cite every important claim with a Markdown link. "
+        "Answer the user's question directly from the results. Never treat the "
+        "results as something the user pasted, and never ask what to do with them. "
         "Separate facts from interpretation and say what you could not verify."
     ),
     "write": (
@@ -59,6 +61,35 @@ PLAN_MODE_TOOLS = {
 
 class ClientGone(Exception):
     """The UI closed the stream (Stop button or window closed)."""
+
+
+_TOOL_MARKUP = re.compile(
+    r"<\s*/?\s*tool\s*call\b|<\s*function\s*=|<\s*parameter\s*=|\btool_call\s*>",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_tool_call(text: str) -> bool:
+    """Catch local models that emit tool syntax as ordinary answer text."""
+    return bool(_TOOL_MARKUP.search(str(text or "")[:500]))
+
+
+def _fallback_from_evidence(evidence: List[str]) -> str:
+    lines = ["I could not get a clean final answer from the model. Here is the evidence I gathered:", ""]
+    for item in evidence:
+        try:
+            data = json.loads(item)
+        except (TypeError, ValueError):
+            continue
+        for result in (data.get("results") or []) if isinstance(data, dict) else []:
+            if not isinstance(result, dict):
+                continue
+            title = trim(str(result.get("title") or "Source"), 80)
+            snippet = trim(str(result.get("snippet") or ""), 200)
+            url = str(result.get("url") or "")
+            lines.append("- [%s](%s) — %s" % (title, url, snippet) if url else "- %s — %s" % (title, snippet))
+    lines.extend(["", "I could not verify a definitive answer from these sources; check the official source for current information."])
+    return "\n".join(lines[:24])
 
 
 def _valid_mode(value: str) -> str:
@@ -89,6 +120,9 @@ def build_system_prompt(
         "- For browser tasks: start browser, goto, snapshot, then act using refs. Re-snapshot after page changes. Be careful with irreversible actions (posting, reacting, sending) and confirm intent if ambiguous.",
         "- Be concise, specific, and practical. Ask a short question only when truly ambiguous.",
         "- Tools return JSON. On {\"error\": ...}, read it, adjust, and try a different approach. Never repeat identical failing calls.",
+        "- Tool results are your own observations, never content the user pasted. Use them to answer the user's latest message directly; do not ask the user what to do with your own search results.",
+        "- When web_search or fetch_url returns sources, synthesize a concise answer with Markdown links to the relevant URLs. Say clearly what is unverified instead of asking the user to choose a task.",
+        "- After at most three research calls (web_search/fetch_url), stop searching and answer with the best evidence you have. Do not keep searching with slightly different queries.",
         "- Work in small steps so failures are cheap.",
         "- For work with three or more steps, call update_plan first and update it as you make progress.",
         "- Answer in Markdown. Use short sections, bullets, tables when useful, and fenced code blocks with a language tag.",
@@ -370,6 +404,7 @@ class Agent:
             self.history.append({"role": "user", "content": text})
             self.db.add_message(self.session, "user", text, now())
             self._touch(text)
+        user_question = text
 
         self.compacted = False
         self.last_usage = {}
@@ -378,6 +413,8 @@ class Agent:
         trace: List[dict] = []
         turn_text: List[str] = []
         seen_calls: Dict[str, int] = {}
+        research_calls = 0
+        force_answer = False
         system_prompt = build_system_prompt(
             self.cfg, self.db, self.memory, mode=self.mode, plan=self.plan
         )
@@ -385,7 +422,7 @@ class Agent:
         try:
             for step in range(self.cfg.max_tool_steps):
                 self._check_cancel()
-                tools = self._tools()
+                tools = [] if force_answer else self._tools()
                 history = self._trimmed_history(len(system_prompt) + TOOLS_CHARS)
                 messages = [{"role": "system", "content": system_prompt}] + history
                 self.last_context = self._context_stats(system_prompt, history)
@@ -483,6 +520,10 @@ class Agent:
                             output = self.runner.run(name, arguments)
                             entry["status"] = "ok" if _result_ok(output) else "error"
                             entry["preview"] = trim(output, 800)
+                        if name in {"web_search", "fetch_url"}:
+                            research_calls += 1
+                            if research_calls >= 4:
+                                force_answer = True
 
                         entry["duration_ms"] = int((time.time() - started) * 1000)
                         self._emit(emit, "tool_end", entry)
@@ -504,12 +545,35 @@ class Agent:
                         self._emit(emit, "usage", {"usage": self.last_usage, "context": self.last_context})
                         self._emit(emit, "done", self._done_payload(answer, trace, "stopped"))
                         return answer
+                    # Local models often mistake tool-role messages for content the
+                    # user pasted. A short user-role reminder makes them answer the
+                    # original question instead of asking what to do with the results.
+                    self.history.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "The tool-role messages above are results from your own "
+                                "tool calls, not something I pasted. Use them to answer "
+                                "my question directly: %s. Include source links, say "
+                                "what is unverified, and do not ask me what to do with "
+                                "the results.%s"
+                                % (
+                                    trim(user_question, 400),
+                                    " Stop using tools now and answer immediately."
+                                    if force_answer
+                                    else "",
+                                )
+                            ),
+                        }
+                    )
                     continue
 
                 self._check_cancel()
                 answer = (response.get("content") or "").strip()
                 if not answer:
                     answer = "The model returned an empty reply. Try again or rephrase."
+                if _looks_like_tool_call(answer):
+                    answer = self._answer_without_tools(user_question, history)
                 self._persist_answer(answer, trace)
                 self._emit(emit, "usage", {"usage": self.last_usage, "context": self.last_context})
                 self._emit(emit, "done", self._done_payload(answer, trace))
@@ -567,6 +631,38 @@ class Agent:
 
         self.history = history
         return history
+
+    def _answer_without_tools(self, question: str, history: List[dict]) -> str:
+        """Recover a prose answer when a local model emits tool syntax as text."""
+        evidence: List[str] = []
+        for message in reversed(history):
+            if message.get("role") == "tool":
+                evidence.append(str(message.get("content") or "")[:3000])
+            if len(evidence) >= 4:
+                break
+        evidence.reverse()
+        prompt = (
+            "Answer the user's question in Markdown prose. Do not emit tool calls "
+            "or tool markup. Use only the evidence below and say what you could not "
+            "verify.\n\nQuestion: %s\n\nEvidence:\n%s"
+            % (trim(question, 400), "\n\n".join(evidence) or "(no evidence)")
+        )
+        try:
+            response = self.llm.chat(
+                [
+                    {
+                        "role": "system",
+                        "content": "You answer questions from provided evidence. Never emit tool calls.",
+                    },
+                    {"role": "user", "content": prompt},
+                ]
+            )
+            text = str(response.get("content") or "").strip()
+            if text and not _looks_like_tool_call(text):
+                return text
+        except LLMError:
+            pass
+        return _fallback_from_evidence(evidence)
 
     def _summarize(self, older: List[dict]) -> str:
         lines = []

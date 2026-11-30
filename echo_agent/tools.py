@@ -326,6 +326,11 @@ class ToolRunner:
     def _tool_web_search(self, query: str, limit: int = 5):
         results = research.web_search(query, limit=max(1, min(_as_int(limit, 5), 10)))
         return {
+            "instruction": (
+                "These results came from your own web_search call. Use them to "
+                "answer the user's latest question directly, with source links. "
+                "Do not ask the user what to do with your own search results."
+            ),
             "count": len(results),
             "results": [
                 {"title": r.title, "url": r.url, "snippet": r.snippet} for r in results
@@ -334,7 +339,15 @@ class ToolRunner:
 
     def _tool_fetch_url(self, url: str):
         page = research.fetch_page(url, max_chars=8000)
-        return {"url": page.url, "title": page.title, "text": page.text}
+        return {
+            "instruction": (
+                "This page came from your own fetch_url call. Use it to answer "
+                "the user's latest question; do not ask what to do with it."
+            ),
+            "url": page.url,
+            "title": page.title,
+            "text": page.text,
+        }
 
     def _tool_research_topic(self, topic: str, sources: int = 4):
         doc, pages, failures = research.research(

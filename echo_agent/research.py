@@ -24,6 +24,32 @@ USER_AGENT = (
 )
 TIMEOUT = 20
 
+SEARCH_STOPWORDS = {
+    "the", "and", "for", "with", "from", "this", "that", "what", "when", "where",
+    "which", "about", "into", "your", "you", "are", "was", "were", "have", "has",
+    "did", "does", "any", "can", "not", "now", "latest", "please", "show", "find",
+}
+
+
+def _search_terms(query: str) -> List[str]:
+    text = str(query).lower()
+    words = re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)+", text)
+    words += re.findall(r"[a-z0-9]+", text)
+    terms = []
+    for word in words:
+        word = word.replace("-", "")
+        if len(word) >= 3 and not word.isdigit() and word not in SEARCH_STOPWORDS:
+            terms.append(word)
+    return list(dict.fromkeys(terms))
+
+
+def _relevant_result(result: SearchResult, terms: List[str]) -> bool:
+    """Drop results that share no meaningful term with the query."""
+    if not terms:
+        return True
+    text = " ".join([result.title, result.snippet, result.url]).lower()
+    return any(term in text for term in terms)
+
 
 class ResearchError(Exception):
     pass
@@ -212,16 +238,17 @@ def web_search(query: str, limit: int = 5) -> List[SearchResult]:
     """Search the web, trying providers in order until one returns results."""
     limit = max(1, min(int(limit or 5), 20))
     failures: List[str] = []
+    terms = _search_terms(query)
 
     try:
         markup = _fetch(
             "https://www.bing.com/search",
             urllib.parse.urlencode({"q": query, "count": max(10, limit * 2)}).encode("utf-8"),
         )
-        results = parse_bing_html(markup)
+        results = [item for item in parse_bing_html(markup) if _relevant_result(item, terms)]
         if results:
             return results[:limit]
-        failures.append("Bing returned no results")
+        failures.append("Bing returned no relevant results")
     except (OSError, ValueError) as exc:
         failures.append("Bing: %s" % exc)
 
@@ -231,10 +258,10 @@ def web_search(query: str, limit: int = 5) -> List[SearchResult]:
             "https://html.duckduckgo.com/html/",
             urllib.parse.urlencode({"q": query}).encode("utf-8"),
         )
-        results = parse_search_html(markup)
+        results = [item for item in parse_search_html(markup) if _relevant_result(item, terms)]
         if results:
             return results[:limit]
-        failures.append("DuckDuckGo returned no results")
+        failures.append("DuckDuckGo returned no relevant results")
     except (OSError, ValueError) as exc:
         failures.append("DuckDuckGo: %s" % exc)
 

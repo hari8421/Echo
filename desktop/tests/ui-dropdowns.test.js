@@ -11,5 +11,6 @@ test('model pickers use native select dropdowns', () => {
   assert.match(html, /<select id="setup-model"/);
   assert.match(html, /<select id="cfg-model"/);
   assert.match(html, /<select id="model-switch"/);
+  assert.match(html, /<select id="chat-model"/);
   assert.doesNotMatch(html, /<datalist/);
 });
