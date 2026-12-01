@@ -112,6 +112,45 @@ test('apiRequest proxies GET and POST JSON', async () => {
   }
 });
 
+test('setup probes OpenAI-compatible and Ollama endpoints', () => withTempHome(async (home) => {
+  const server = http.createServer((request, response) => {
+    const send = (payload) => {
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify(payload));
+    };
+    if (request.url === '/v1/models') {
+      send({ data: [{ id: 'openai-model' }, { id: 'second-model' }] });
+    } else if (request.url === '/api/tags') {
+      send({ models: [{ name: 'ollama-model:latest' }] });
+    } else {
+      response.writeHead(404);
+      response.end();
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const openai = await backend.readSetupInfo({ provider: 'openai', baseUrl: `${base}/v1` });
+    assert.equal(openai.provider, 'openai');
+    assert.equal(openai.baseUrl, `${base}/v1`);
+    assert.deepEqual(openai.endpoint.models, ['openai-model', 'second-model']);
+    assert.equal(openai.endpoint.available, true);
+    assert.equal(openai.endpoint.label, 'Endpoint');
+
+    const ollama = await backend.readSetupInfo({ provider: 'ollama', baseUrl: base });
+    assert.equal(ollama.provider, 'ollama');
+    assert.deepEqual(ollama.endpoint.models, ['ollama-model:latest']);
+    assert.equal(ollama.endpoint.available, true);
+
+    const down = await backend.readSetupInfo({ provider: 'ollama', baseUrl: 'http://127.0.0.1:9' });
+    assert.equal(down.endpoint.available, false);
+    assert.deepEqual(down.endpoint.models, []);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}));
+
 test('external links accept only http(s)', () => {
   assert.equal(backend.isSafeExternalUrl('https://example.com'), true);
   assert.equal(backend.isSafeExternalUrl('http://localhost:1234'), true);

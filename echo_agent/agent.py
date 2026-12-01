@@ -378,11 +378,15 @@ class Agent:
         self.db.set_session_plan(self.session, json.dumps(plan, ensure_ascii=False))
         return plan
 
-    def chat(self, text: str) -> str:
-        return self._run(text, emit=None)
+    def chat(self, text: str, display_text: Optional[str] = None) -> str:
+        return self._run(text, emit=None, display_text=display_text)
 
-    def chat_stream(self, text: str, emit, cancelled=None) -> str:
-        return self._run(text, emit=emit, cancelled=cancelled)
+    def chat_stream(
+        self, text: str, emit, cancelled=None, display_text: Optional[str] = None
+    ) -> str:
+        return self._run(
+            text, emit=emit, cancelled=cancelled, display_text=display_text
+        )
 
     def retry_stream(self, emit, cancelled=None) -> str:
         return self._run("", emit=emit, retry=True, cancelled=cancelled)
@@ -391,7 +395,14 @@ class Agent:
         if self._cancelled is not None and self._cancelled():
             raise ClientGone()
 
-    def _run(self, text: str, emit=None, retry: bool = False, cancelled=None) -> str:
+    def _run(
+        self,
+        text: str,
+        emit=None,
+        retry: bool = False,
+        cancelled=None,
+        display_text: Optional[str] = None,
+    ) -> str:
         self._cancelled = cancelled
         if retry:
             self.db.delete_last_assistant(self.session)
@@ -405,8 +416,9 @@ class Agent:
                 return ""
             self.store.sync()
             self.history.append({"role": "user", "content": text})
-            self.db.add_message(self.session, "user", text, now())
-            self._touch(text)
+            stored = display_text if display_text is not None else text
+            self.db.add_message(self.session, "user", stored, now())
+            self._touch(stored)
         user_question = text
 
         self.compacted = False

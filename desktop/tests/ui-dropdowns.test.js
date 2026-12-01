@@ -22,3 +22,34 @@ test('chat controls expose new chat, model refresh and thinking stream', () => {
   assert.match(app, /case 'reasoning':/);
   assert.match(app, /reasoning: meta\.reasoning/);
 });
+
+test('sidebar can be toggled from the top bar and stays in sync on narrow layouts', () => {
+  assert.match(html, /id="toggle-sidebar"/);
+  assert.match(app, /\$\('toggle-sidebar'\)\.addEventListener\('click', toggleSidebar\)/);
+  assert.match(app, /document\.body\.classList\.toggle\('sidebar-off'\)/);
+  assert.doesNotMatch(app, /sidebar-hidden/);
+  assert.doesNotMatch(html, /sidebar-hidden/);
+});
+
+test('new chat sends a POST body so the backend does not treat it as a GET', () => {
+  assert.match(app, /api\('\/api\/chat\/new', \{\}\)/);
+});
+
+test('delete chat refreshes with the session returned by the backend', () => {
+  assert.match(app, /const data = await api\('\/api\/chat\/delete', \{ session: state\.session \}\);/);
+  assert.match(app, /await refreshState\(data\.session \|\| ''\);/);
+});
+
+test('model warnings survive success banners', () => {
+  assert.match(app, /function modelWarning/);
+  assert.match(app, /Settings saved\. \$\{warning\}/);
+  assert.match(app, /if \(warning\) banner\(warning, 'bad'\);/);
+  assert.match(app, /else if \(modelData\) banner\('Refreshed\.'\);/);
+});
+
+test('setup probes the selected provider and endpoint', () => {
+  assert.match(app, /const SETUP_BASE_URLS/);
+  assert.match(app, /bridge\.setupInfo\(\{/);
+  assert.match(app, /setup\.endpoint\?\.models\?\.length/);
+  assert.match(html, /id="setup-base-url"/);
+});

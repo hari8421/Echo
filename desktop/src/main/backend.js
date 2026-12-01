@@ -14,6 +14,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const LM_STUDIO_URL = 'http://127.0.0.1:1234/v1';
+const OLLAMA_URL = 'http://127.0.0.1:11434';
 const HOST = '127.0.0.1';
 
 function echoHome() {
@@ -236,33 +237,53 @@ function saveSetup({ provider, baseUrl, base_url, model, apiKey, api_key } = {})
   return envPath;
 }
 
-async function probeModels(baseUrl) {
+function normalizeBaseUrl(value) {
+  return String(value || '').trim().replace(/\/+$/, '');
+}
+
+async function probeModels(baseUrl, provider = 'openai') {
+  const base = normalizeBaseUrl(baseUrl);
+  if (!base) return { available: false, models: [], provider, baseUrl: base };
+  const ollama = provider === 'ollama';
+  const target = ollama ? `${base}/api/tags` : `${base}/models`;
   try {
-    const response = await fetch(`${baseUrl.replace(/\/+$/, '')}/models`, {
-      signal: AbortSignal.timeout(2000),
-    });
-    if (!response.ok) return { available: false, models: [] };
+    const response = await fetch(target, { signal: AbortSignal.timeout(2000) });
+    if (!response.ok) return { available: false, models: [], provider, baseUrl: base };
     const data = await response.json();
-    const models = Array.isArray(data?.data)
-      ? data.data.map((item) => String(item?.id || '')).filter(Boolean)
-      : [];
-    return { available: true, models };
+    const models = ollama
+      ? (Array.isArray(data?.models)
+        ? data.models.map((item) => String(item?.name || '')).filter(Boolean)
+        : [])
+      : (Array.isArray(data?.data)
+        ? data.data.map((item) => String(item?.id || '')).filter(Boolean)
+        : []);
+    return { available: true, models, provider, baseUrl: base };
   } catch (_) {
-    return { available: false, models: [] };
+    return { available: false, models: [], provider, baseUrl: base };
   }
 }
 
-async function readSetupInfo() {
+async function readSetupInfo(options = {}) {
   const home = echoHome();
   const envPath = path.join(home, '.env');
   const values = readEnvFile(envPath);
   const configured = Boolean(values.ECHO_PROVIDER && values.ECHO_BASE_URL && values.ECHO_MODEL);
-  const lmStudio = await probeModels(LM_STUDIO_URL);
+  const provider = String(options.provider || values.ECHO_PROVIDER || 'openai').trim() === 'ollama'
+    ? 'ollama'
+    : 'openai';
+  const fallback = provider === 'ollama' ? OLLAMA_URL : LM_STUDIO_URL;
+  const baseUrl = normalizeBaseUrl(options.baseUrl || options.base_url || values.ECHO_BASE_URL || fallback) || fallback;
+  const endpoint = await probeModels(baseUrl, provider);
+  const label = provider === 'ollama'
+    ? (baseUrl === OLLAMA_URL ? 'Ollama' : 'Endpoint')
+    : (baseUrl === LM_STUDIO_URL ? 'LM Studio' : 'Endpoint');
   return {
     firstRun: !configured,
     home,
     envPath,
-    lmStudio: { baseUrl: LM_STUDIO_URL, ...lmStudio },
+    provider,
+    baseUrl,
+    endpoint: { ...endpoint, label },
   };
 }
 
@@ -277,10 +298,12 @@ function isSafeExternalUrl(value) {
 
 module.exports = {
   LM_STUDIO_URL,
+  OLLAMA_URL,
   apiRequest,
   echoHome,
   getFreePort,
   isSafeExternalUrl,
+  probeModels,
   readEnvFile,
   readSetupInfo,
   resolveBackend,

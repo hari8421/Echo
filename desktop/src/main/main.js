@@ -78,7 +78,7 @@ function registerIpc() {
     home: backend.echoHome(),
   }));
 
-  ipcMain.handle('echo:setup-info', () => backend.readSetupInfo());
+  ipcMain.handle('echo:setup-info', (_event, options) => backend.readSetupInfo(options));
 
   ipcMain.handle('echo:setup-save', (_event, values) => backend.saveSetup(values));
 

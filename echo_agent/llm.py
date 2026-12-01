@@ -556,27 +556,39 @@ class LLM:
     def ping(self) -> dict:
         if self.cfg.provider == "ollama":
             data = _get(self.cfg.base_url + "/api/tags")
-            models = [model.get("name", "") for model in data.get("models", [])]
+            raw = data.get("models") if isinstance(data, dict) else None
+            models = (
+                [model.get("name", "") for model in raw if isinstance(model, dict)]
+                if isinstance(raw, list)
+                else []
+            )
+            present = (
+                any(
+                    name == self.cfg.model or name.startswith(self.cfg.model + ":")
+                    for name in models
+                )
+                if isinstance(raw, list)
+                else True
+            )
             return {
                 "ok": True,
                 "models": models,
-                "model_present": any(
-                    name == self.cfg.model or name.startswith(self.cfg.model + ":")
-                    for name in models
-                ),
+                "model_present": present,
             }
         headers = {}
         if self.cfg.api_key:
             headers["Authorization"] = "Bearer " + self.cfg.api_key
         data = _get(self.cfg.base_url + "/models", headers)
+        raw = data.get("data") if isinstance(data, dict) else None
         models = []
-        for item in data.get("data", []) if isinstance(data, dict) else []:
-            if isinstance(item, dict):
-                name = item.get("id") or item.get("name") or ""
-                if name and str(name) not in models:
-                    models.append(str(name))
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, dict):
+                    name = item.get("id") or item.get("name") or ""
+                    if name and str(name) not in models:
+                        models.append(str(name))
         return {
             "ok": True,
             "models": models,
-            "model_present": (self.cfg.model in models) if models else True,
+            "model_present": (self.cfg.model in models) if isinstance(raw, list) else True,
         }

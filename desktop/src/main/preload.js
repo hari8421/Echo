@@ -7,7 +7,7 @@ contextBridge.exposeInMainWorld('echo', Object.freeze({
   platform: process.platform,
 
   info: () => ipcRenderer.invoke('echo:info'),
-  setupInfo: () => ipcRenderer.invoke('echo:setup-info'),
+  setupInfo: (options) => ipcRenderer.invoke('echo:setup-info', options),
   saveSetup: (values) => ipcRenderer.invoke('echo:setup-save', values),
   startBackend: () => ipcRenderer.invoke('echo:backend-start'),
   api: (apiPath, body) => ipcRenderer.invoke('echo:api', apiPath, body),

@@ -78,7 +78,9 @@ class BrowserSession:
 
     def start(self, headless: bool = False, profile_dir: str = "") -> Dict[str, Any]:
         if self.state is not None:
-            return self.status()
+            current = self.status()
+            if current.get("running"):
+                return current
         pw = _get_playwright()
         profile_dir = (profile_dir or "").strip()
         resolved_profile = ""
@@ -120,21 +122,45 @@ class BrowserSession:
         return self.status()
 
     def _page(self):
-        if self.state is None:
+        if self.state is None or not self.status().get("running"):
             raise BrowserError("Browser is not running. Call browser_start first.")
         return self.state.page
+
+    def _reset(self) -> None:
+        """Forget a session whose browser or Playwright connection has died."""
+        state = self.state
+        self.state = None
+        if state is None:
+            return
+        for obj in (state.context, state.browser):
+            try:
+                if obj is not None:
+                    obj.close()
+            except Exception:
+                pass
 
     def status(self) -> Dict[str, Any]:
         if self.state is None:
             return {"running": False}
         page = self.state.page
-        return {
-            "running": True,
-            "headless": self.state.headless,
-            "profile_dir": self.state.profile_dir,
-            "url": page.url,
-            "title": page.title() if not page.is_closed() else "",
-        }
+        try:
+            if page.is_closed():
+                self._reset()
+                return {"running": False}
+            return {
+                "running": True,
+                "headless": self.state.headless,
+                "profile_dir": self.state.profile_dir,
+                "url": page.url,
+                "title": page.title(),
+            }
+        except Exception:
+            # The browser can be closed by the user, crash, or lose its
+            # connection to Playwright. Clear the stale session so the next
+            # status check and Start click can recover instead of failing
+            # forever with "Playwright connection closed".
+            self._reset()
+            return {"running": False}
 
     def close(self) -> Dict[str, Any]:
         if self.state is None:

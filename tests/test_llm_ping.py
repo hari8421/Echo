@@ -45,6 +45,12 @@ class LlmPingTests(unittest.TestCase):
         self.assertEqual(info["models"], [])
         self.assertTrue(info["model_present"])
 
+    def test_empty_model_list_is_reported_as_missing(self):
+        with patch("echo_agent.llm._get", return_value={"data": []}):
+            info = LLM(self.cfg).ping()
+        self.assertEqual(info["models"], [])
+        self.assertFalse(info["model_present"])
+
 
 if __name__ == "__main__":
     unittest.main()

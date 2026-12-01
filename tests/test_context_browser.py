@@ -41,6 +41,17 @@ class AttachmentContextTests(unittest.TestCase):
         self.assertEqual(build_attachment_context("not a list"), "")
         self.assertEqual(build_attachment_context([None, 42]), "")
 
+    def test_compact_label_lists_file_names_only(self):
+        from echo_agent.ui import attachment_label
+
+        label = attachment_label(
+            [{"name": "notes.md", "content": "secret"}, {"name": "data.csv", "content": "a,b"}]
+        )
+        self.assertEqual(label, "\n\n[Attached: notes.md, data.csv]")
+        self.assertNotIn("secret", label)
+        self.assertEqual(attachment_label("not a list"), "")
+        self.assertEqual(attachment_label([None, 42]), "")
+
 
 class ContextCompactionTests(unittest.TestCase):
     def setUp(self):
@@ -152,6 +163,33 @@ class BrowserSessionTests(unittest.TestCase):
     def tearDown(self):
         browser._PW_LOCAL.pw = None
         browser.get_session().state = None
+
+    def test_dead_browser_state_is_cleared(self):
+        class ClosedPage(FakePage):
+            def is_closed(self):
+                return True
+
+        page = ClosedPage()
+        session = browser.BrowserSession()
+        session.state = browser.BrowserState(None, FakeBrowser(page), FakeContext(page), page, False)
+        self.assertEqual(session.status(), {"running": False})
+        self.assertIsNone(session.state)
+
+    def test_start_recovers_after_the_browser_connection_closes(self):
+        class BrokenPage(FakePage):
+            def is_closed(self):
+                raise RuntimeError("Playwright connection closed")
+
+        page = BrokenPage()
+        fake = FakePlaywright()
+        fake.chromium.calls = 1  # next launch succeeds
+        session = browser.BrowserSession()
+        session.state = browser.BrowserState(fake, FakeBrowser(page), FakeContext(page), page, False)
+        browser._PW_LOCAL.pw = fake
+
+        started = session.start()
+        self.assertTrue(started["running"])
+        self.assertEqual(fake.chromium.calls, 2)
 
     def test_failed_start_can_be_retried_on_the_same_thread(self):
         fake = FakePlaywright()

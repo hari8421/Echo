@@ -30,6 +30,16 @@ class FastLLM:
         return {"content": "Hello world", "tool_calls": [], "usage": {"total_tokens": 9}}
 
 
+class CapturingLLM(FastLLM):
+    """FastLLM that records the exact messages sent to the model."""
+
+    messages = []
+
+    def stream_chat(self, messages, tools=None, emit=None):
+        CapturingLLM.messages = messages
+        return super().stream_chat(messages, tools=tools, emit=emit)
+
+
 class ToolLLM:
     """First call asks for a plan update, second call answers."""
 
@@ -147,6 +157,41 @@ class StreamingUITests(unittest.TestCase):
         self.assertEqual(state["messages"][-1]["content"], "Hello world")
         self.assertEqual(state["messages"][-1]["meta"]["usage"]["total_tokens"], 9)
         self.assertIn("id", state["messages"][-1])
+
+    def test_attachment_text_reaches_model_but_not_the_persisted_bubble(self):
+        secret = "ATTACHMENT-SECRET-BODY"
+        events = []
+        with patch("echo_agent.agent.LLM", CapturingLLM):
+            self._read_stream(
+                {
+                    "message": "summarize this",
+                    "session": "stream-attach",
+                    "stream_id": "s-attach",
+                    "attachments": [{"name": "notes.txt", "content": secret}],
+                },
+                events,
+            )
+        sent = "\n".join(str(message.get("content") or "") for message in CapturingLLM.messages)
+        self.assertIn(secret, sent)
+
+        state = self._get("/api/state?session=stream-attach")
+        user = state["messages"][0]
+        self.assertEqual(user["role"], "user")
+        self.assertEqual(user["content"], "summarize this\n\n[Attached: notes.txt]")
+        self.assertNotIn(secret, user["content"])
+
+    def test_state_never_reports_a_deleted_session(self):
+        self.db.upsert_session("chat-old", "Old chat", "2026-01-01T00:00:00", "2026-01-01T00:00:00")
+        self.db.add_message("chat-old", "user", "older", "2026-01-01T00:00:01")
+        self.db.upsert_session("chat-new", "New chat", "2026-01-02T00:00:00", "2026-01-02T00:00:00")
+        self.db.add_message("chat-new", "user", "newer", "2026-01-02T00:00:01")
+
+        deleted = self._post("/api/chat/delete", {"session": "chat-new"})
+        self.assertEqual(deleted["deleted"], "chat-new")
+
+        state = self._get("/api/state?session=chat-new")
+        self.assertEqual(state["session"], "chat-old")
+        self.assertEqual([message["content"] for message in state["messages"]], ["older"])
 
     def test_stream_reports_plan_and_tool_events(self):
         events = []

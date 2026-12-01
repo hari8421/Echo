@@ -594,7 +594,6 @@ body[data-platform="darwin"] .topbar button, body[data-platform="darwin"] .topba
 @media (max-width: 760px) {
   .app { grid-template-columns: 0 minmax(0, 1fr); }
   .sidebar { position: fixed; z-index: 20; width: 260px; height: 100vh; box-shadow: var(--shadow); }
-  body.sidebar-hidden .sidebar { margin-left: -260px; }
   .suggestions { grid-template-columns: 1fr; }
   .msg.user { max-width: 100%; }
 }

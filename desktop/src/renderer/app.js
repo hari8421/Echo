@@ -21,6 +21,11 @@
     write: { label: 'Write', hint: 'Polished long-form writing' },
   };
 
+  const SETUP_BASE_URLS = {
+    openai: 'http://127.0.0.1:1234/v1',
+    ollama: 'http://127.0.0.1:11434',
+  };
+
   const SUGGESTIONS = [
     {
       icon: 'i-plan',
@@ -73,6 +78,7 @@
   let sessionSearchTimer = null;
   let pendingRewind = null;
   let activeStream = null;
+  let creatingChat = false;
   let paletteItems = [];
   let paletteIndex = 0;
   let paletteSearchTimer = null;
@@ -878,28 +884,45 @@
   }
 
   async function newChat() {
-    const data = await api('/api/chat/new');
-    state.session = data.session;
-    state.messages = [];
-    state.plan = [];
-    state.usage = {};
-    state.context = {};
-    state.attachments = [];
-    pendingRewind = null;
-    renderAttachments();
-    renderEditBanner();
-    setTab('chat');
-    await refreshState(data.session);
-    $('chat-input').focus();
+    if (creatingChat || activeStream) return;
+    if (!state.messages.length && !state.attachments.length) {
+      setTab('chat');
+      $('chat-input').focus();
+      return;
+    }
+    creatingChat = true;
+    $('new-chat').disabled = true;
+    $('new-chat-top').disabled = true;
+    $('chat-send').disabled = true;
+    try {
+      const data = await api('/api/chat/new', {});
+      state.session = data.session;
+      state.messages = [];
+      state.plan = [];
+      state.usage = {};
+      state.context = {};
+      state.attachments = [];
+      pendingRewind = null;
+      renderAttachments();
+      renderEditBanner();
+      setTab('chat');
+      await refreshState(data.session);
+    } finally {
+      creatingChat = false;
+      $('new-chat').disabled = false;
+      $('new-chat-top').disabled = false;
+      $('chat-send').disabled = Boolean(activeStream);
+      $('chat-input').focus();
+    }
   }
 
   async function deleteChat() {
     if (!state.session) return;
     if (!window.confirm('Delete this chat? Your documents are not affected.')) return;
-    await api('/api/chat/delete', { session: state.session });
+    const data = await api('/api/chat/delete', { session: state.session });
     pendingRewind = null;
     renderEditBanner();
-    await refreshState();
+    await refreshState(data.session || '');
     banner('Chat deleted. Your documents are unchanged.');
   }
 
@@ -1065,6 +1088,8 @@
     $('chat-stop').classList.toggle('hidden', !busy);
     $('stream-status').classList.toggle('hidden', !busy);
     $('chat-send').disabled = busy;
+    $('new-chat').disabled = busy;
+    $('new-chat-top').disabled = busy;
     $('chat-input').setAttribute('aria-busy', busy ? 'true' : 'false');
     updateModeUI();
     if (!busy) setStreamStatus('');
@@ -1239,7 +1264,7 @@
   }
 
   async function sendChat(options = {}) {
-    if (activeStream) return;
+    if (activeStream || creatingChat) return;
     const retry = Boolean(options.retry);
     const text = $('chat-input').value.trim();
     const attachments = retry ? [] : state.attachments.slice();
@@ -1394,8 +1419,21 @@
 
   // -- Browser -------------------------------------------------------------
 
+  function showBrowserUnavailable(message) {
+    $('browser-status').textContent = 'Browser unavailable';
+    $('browser-detail').textContent = message;
+    $('browser-install').disabled = false;
+    $('count-browser').textContent = 'off';
+  }
+
   async function renderBrowserStatus() {
-    const status = await api('/api/browser/status');
+    let status;
+    try {
+      status = await api('/api/browser/status');
+    } catch (error) {
+      showBrowserUnavailable(error.message);
+      return null;
+    }
     const running = Boolean(status.open || status.running);
     const install = status.install || {};
     const installLabel = {
@@ -1409,6 +1447,7 @@
     $('browser-detail').textContent = install.message || (status.chromium_path || 'No browser path reported.');
     $('browser-install').disabled = install.status === 'installing';
     $('count-browser').textContent = running ? 'on' : 'off';
+    return status;
   }
 
   async function browserOp(apiPath, body, label) {
@@ -1419,6 +1458,7 @@
     } catch (error) {
       banner(`${label}: ${error.message}`, 'bad');
       $('browser-out').textContent = error.message;
+      await renderBrowserStatus();
     }
   }
 
@@ -1452,29 +1492,36 @@
       fillModelSelect(id, models, current);
       $(id).title = current ? `Switch model · ${current}` : 'Choose a model';
     }
-    if (!data.model_present && data.model) {
-      banner(`Model ${data.model} is not loaded in ${data.provider}. Pick one from the model list in Settings.`, 'bad');
-    }
+    if (!data.model_present && data.model) banner(modelWarning(data), 'bad');
     return data;
+  }
+
+  function modelWarning(data) {
+    if (data && data.model && data.model_present === false) {
+      if (!data.models || !data.models.length) {
+        return 'The model endpoint returned no models. Load a model, then refresh.';
+      }
+      return `Model ${data.model} is not loaded in ${data.provider}. Pick one from the model list in Settings.`;
+    }
+    return '';
   }
 
   async function loadModels(retries = 2) {
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
-        await fetchModels();
-        return true;
+        return await fetchModels();
       } catch (_) {
         if (attempt === retries) {
           for (const id of ['model-switch', 'chat-model']) {
             setSelectValue(id, (state.config || {}).model || '');
             $(id).title = 'Model list unavailable — click to retry';
           }
-          return false;
+          return null;
         }
         await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
       }
     }
-    return false;
+    return null;
   }
 
   async function saveConfig() {
@@ -1499,8 +1546,12 @@
     $('cfg-api-key').value = '';
     await loadConfig();
     renderSettings();
-    await loadModels();
-    banner('Settings saved to your workspace.');
+    const modelData = await loadModels();
+    const warning = modelWarning(modelData);
+    banner(
+      warning ? `Settings saved. ${warning}` : 'Settings saved to your workspace.',
+      warning ? 'bad' : ''
+    );
   }
 
   async function testModel() {
@@ -1531,10 +1582,12 @@
   async function refreshAll() {
     await refreshState(state.session);
     if (currentDoc) await attempt(() => selectDoc(currentDoc.id), 'Cannot reload document');
-    await attempt(loadModels, 'Cannot load models');
+    const modelData = await attempt(loadModels, 'Cannot load models');
     await attempt(renderHealth, 'Cannot check workspace');
     await attempt(renderLog, 'Cannot read log');
-    banner('Refreshed.');
+    const warning = modelWarning(modelData);
+    if (warning) banner(warning, 'bad');
+    else if (modelData) banner('Refreshed.');
   }
 
   function fillModelSelect(id, models, current = '') {
@@ -1766,15 +1819,23 @@
     const button = $('setup-refresh');
     button.disabled = true;
     try {
-      const setup = await bridge.setupInfo();
-      const models = setup.lmStudio.models || [];
-      if (!$('setup-base-url').value.trim()) $('setup-base-url').value = setup.lmStudio.baseUrl;
-      fillModelSelect('setup-model', models, $('setup-model').value || models[0] || '');
+      const setup = await bridge.setupInfo({
+        provider: $('setup-provider').value,
+        baseUrl: $('setup-base-url').value.trim(),
+      });
+      const endpoint = setup.endpoint || { models: [], baseUrl: setup.baseUrl, label: 'Endpoint' };
+      const models = endpoint.models || [];
+      if (!$('setup-base-url').value.trim()) {
+        $('setup-base-url').value = endpoint.baseUrl || setup.baseUrl || '';
+      }
+      const current = $('setup-model').value;
+      fillModelSelect('setup-model', models, models.includes(current) ? current : (models[0] || ''));
       $('setup-detected').classList.toggle('off', !models.length);
       if (models.length) {
-        $('setup-detected').textContent = `LM Studio detected · ${models.length} model${models.length === 1 ? '' : 's'} available.`;
+        $('setup-detected').textContent = `${endpoint.label || 'Endpoint'} detected · ${models.length} model${models.length === 1 ? '' : 's'} available.`;
       } else {
-        $('setup-detected').textContent = 'LM Studio was not detected on port 1234. Start it, then refresh — or enter another endpoint below.';
+        const label = endpoint.label === 'Endpoint' ? 'The endpoint' : (endpoint.label || 'The endpoint');
+        $('setup-detected').textContent = `${label} was not detected. Check the endpoint, start the server, then refresh.`;
       }
       return setup;
     } finally {
@@ -1817,14 +1878,26 @@
   function wire() {
     $('setup-refresh').addEventListener('click', () => attempt(async () => {
       const setup = await refreshSetupInfo();
-      if (setup.lmStudio.models.length) banner('Model list refreshed.');
+      if (setup.endpoint?.models?.length) banner('Model list refreshed.');
     }, 'Cannot refresh models'));
 
-    $('setup-connect').addEventListener('click', () => attempt(async () => {
+    $('setup-provider').addEventListener('change', () => attempt(async () => {
       const provider = $('setup-provider').value;
-      if (provider === 'openai' && !$('setup-base-url').value.trim()) {
-        throw new Error('Enter the LM Studio endpoint.');
+      const other = provider === 'ollama' ? 'openai' : 'ollama';
+      const current = $('setup-base-url').value.trim();
+      if (!current || current === SETUP_BASE_URLS[other]) {
+        $('setup-base-url').value = SETUP_BASE_URLS[provider] || '';
       }
+      await refreshSetupInfo();
+    }, 'Cannot refresh models'));
+
+    $('setup-base-url').addEventListener('change', () => attempt(refreshSetupInfo, 'Cannot reach endpoint'));
+
+    $('setup-connect').addEventListener('click', () => attempt(async () => {
+      if (!$('setup-base-url').value.trim()) {
+        throw new Error('Enter the model endpoint.');
+      }
+      const provider = $('setup-provider').value;
       const model = $('setup-model').value.trim();
       if (!model) throw new Error('Choose the model to use.');
       await bridge.saveSetup({
@@ -1853,8 +1926,11 @@
       $(id).addEventListener('click', () => attempt(newChat, 'Cannot create chat'));
     }
     $('models-refresh').addEventListener('click', () => attempt(async () => {
-      if (await loadModels(0)) banner('Model list refreshed.');
-      else throw new Error('The model endpoint is unreachable.');
+      const data = await loadModels(0);
+      if (!data) throw new Error('The model endpoint is unreachable.');
+      const warning = modelWarning(data);
+      if (warning) banner(warning, 'bad');
+      else banner('Model list refreshed.');
     }, 'Cannot refresh models'));
     for (const id of ['model-switch', 'chat-model']) {
       $(id).addEventListener('click', () => {
@@ -1913,6 +1989,7 @@
     $('test-model').addEventListener('click', () => attempt(testModel, 'Cannot reach model'));
 
     $('theme-btn').addEventListener('click', toggleTheme);
+    $('toggle-sidebar').addEventListener('click', toggleSidebar);
     $('palette-btn').addEventListener('click', openPalette);
     $('brand-palette').addEventListener('click', openPalette);
     $('plan-toggle').addEventListener('click', () => {

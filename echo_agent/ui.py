@@ -34,6 +34,21 @@ ATTACHMENT_MAX_CHARS = 20000
 ATTACHMENT_TOTAL_CHARS = 60000
 
 
+def attachment_label(attachments) -> str:
+    """A compact, persisted label for files attached to a chat message."""
+    if not isinstance(attachments, list):
+        return ""
+    names = []
+    for item in attachments[:ATTACHMENT_MAX_FILES]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "attachment").strip().replace("\n", " ")[:120] or "attachment"
+        names.append(name)
+    if not names:
+        return ""
+    return "\n\n[Attached: %s]" % ", ".join(names)
+
+
 def build_attachment_context(attachments) -> str:
     """Turn client-provided text files into a bounded prompt section."""
     if not isinstance(attachments, list):
@@ -354,8 +369,18 @@ def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHT
                 try:
                     ws = workspace()
                     session = parse_qs(parsed.query).get("session", [""])[0] or ws.agent.session
-                    if session and session != ws.agent.session and ws.db.session(session):
-                        ws.set_agent(session)
+                    if session and ws.db.session(session):
+                        if session != ws.agent.session:
+                            ws.set_agent(session)
+                    elif not ws.db.session(ws.agent.session):
+                        # A session can be deleted from another request thread
+                        # while this thread's agent still points at it. Never
+                        # report a session that no longer exists: fall back to
+                        # the latest one. Keep the in-memory agent when the
+                        # workspace is still empty, so its id stays stable.
+                        latest = ws.db.sessions(1)
+                        if latest:
+                            ws.set_agent(latest[0]["id"])
                     self._send(200, _snapshot(cfg, ws.db, ws.store, ws.memory, ws.agent.session))
                 except (OSError, LLMError) as exc:
                     self._send(500, {"error": str(exc)})
@@ -443,12 +468,12 @@ def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHT
             if mode:
                 ws.agent.set_mode(mode)
             retry = bool(data.get("retry"))
-            message = str(data.get("message") or "")
-            if not retry:
-                message += build_attachment_context(data.get("attachments"))
-                if not message.strip():
-                    self._send(400, {"error": "Message is required."})
-                    return
+            raw_message = str(data.get("message") or "")
+            display_message = raw_message + attachment_label(data.get("attachments"))
+            message = raw_message + build_attachment_context(data.get("attachments"))
+            if not retry and not message.strip():
+                self._send(400, {"error": "Message is required."})
+                return
             stream_id = str(data.get("stream_id") or "").strip()
             cancel_event = register_stream(stream_id)
             cancelled = (lambda: cancel_event.is_set()) if cancel_event else None
@@ -483,7 +508,12 @@ def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHT
                 if retry:
                     ws.agent.retry_stream(emit, cancelled=cancelled)
                 else:
-                    ws.agent.chat_stream(message, emit, cancelled=cancelled)
+                    ws.agent.chat_stream(
+                        message,
+                        emit,
+                        cancelled=cancelled,
+                        display_text=display_message,
+                    )
             except ClientGone:
                 try:
                     ws.set_agent(ws.agent.session)
@@ -551,9 +581,12 @@ def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHT
                 mode = str(data.get("mode") or "").strip()
                 if mode:
                     ws.agent.set_mode(mode)
-                message = str(data.get("message") or "")
-                message += build_attachment_context(data.get("attachments"))
-                answer = ws.agent.chat(message)
+                raw_message = str(data.get("message") or "")
+                message = raw_message + build_attachment_context(data.get("attachments"))
+                answer = ws.agent.chat(
+                    message,
+                    display_text=raw_message + attachment_label(data.get("attachments")),
+                )
                 self._send(200, {"answer": answer, "trace": list(trace), "session": ws.agent.session, "title": ws.agent.title, "mode": ws.agent.mode, "plan": ws.agent.plan})
                 return
             if path == "/api/chat/new":
