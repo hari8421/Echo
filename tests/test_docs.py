@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from echo_agent.config import Config
 from echo_agent.db import Database
@@ -73,6 +74,22 @@ class DocStoreTests(unittest.TestCase):
         external.unlink()
         self.store.sync()
         self.assertIsNone(self.store.get("external-note"))
+
+    def test_sync_does_not_reread_unchanged_documents(self):
+        self.store.create("Cached note", "The body is already indexed.")
+        with patch.object(Path, "read_text", side_effect=AssertionError("unchanged file was reread")):
+            self.assertEqual(self.store.sync(), 0)
+
+    def test_semantic_hits_include_text_and_title_without_extra_lookups(self):
+        doc = self.store.create("Semantic note", "Kayaks and coastal touring.")
+        self.db.replace_chunks(doc.id, doc.title, ["A completely unrelated chunk"], [[1.0, 0.0]])
+        self.cfg.embed_model = "fake-embedder"
+        with patch("echo_agent.retrieval.embeddings.embed_texts", return_value=[[1.0, 0.0]]):
+            with patch.object(self.db, "doc", side_effect=AssertionError("extra document lookup")):
+                hits = Retriever(self.cfg, self.db).search("no keyword match", limit=3)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].title, "Semantic note")
+        self.assertEqual(hits[0].text, "A completely unrelated chunk")
 
     def test_chunk_text_overlaps_long_input(self):
         body = "\n\n".join("paragraph %d %s" % (i, "word " * 120) for i in range(4))

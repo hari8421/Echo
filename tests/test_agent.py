@@ -28,6 +28,15 @@ class AgentTests(unittest.TestCase):
         self.db.close()
         self.tmp.cleanup()
 
+    def test_new_session_ids_do_not_collide_within_the_same_second(self):
+        with patch("echo_agent.agent.datetime") as fixed:
+            fixed.now.return_value.strftime.return_value = "20261210-120000"
+            first = Agent(self.cfg, self.db, self.store, self.memory, llm=FakeLLM())
+            second = Agent(self.cfg, self.db, self.store, self.memory, llm=FakeLLM())
+        self.assertNotEqual(first.session, second.session)
+        self.assertTrue(first.session.startswith("chat-20261210-120000-"))
+        self.assertTrue(second.session.startswith("chat-20261210-120000-"))
+
     def test_chat_runs_tool_then_answers(self):
         llm = FakeLLM(
             {

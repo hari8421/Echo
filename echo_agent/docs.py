@@ -129,17 +129,20 @@ class DocStore:
 
     def _index_path(self, path: Path, doc_id: str, force: bool = False) -> bool:
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
             mtime = path.stat().st_mtime
         except OSError:
             return False
-        meta, body, tags = parse_frontmatter(text)
-        title = (meta.get("title") or doc_id.replace("-", " ").title()).strip()
         row = self.db.doc(doc_id)
         if row and not force and abs(float(row["mtime"]) - mtime) < 1e-6:
             if row["path"] != str(path):
                 self.db.update_doc_path(doc_id, str(path))
             return False
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        meta, body, tags = parse_frontmatter(text)
+        title = (meta.get("title") or doc_id.replace("-", " ").title()).strip()
         created = meta.get("created") or (row["created_at"] if row else now())
         updated = meta.get("updated") or (row["updated_at"] if row else now())
         self.db.upsert_doc(

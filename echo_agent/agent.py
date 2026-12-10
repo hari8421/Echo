@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import uuid
 from datetime import datetime
 from typing import Dict, List, Optional
 
@@ -220,7 +221,9 @@ class Agent:
         self.runner = ToolRunner(cfg, db, store, memory, self.llm)
         self.retriever = Retriever(cfg, db)
         self.on_tool = on_tool
-        self.session = session or "chat-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.session = session or (
+            "chat-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
+        )
         self.history: List[dict] = []
         self.compacted = False
         self.last_usage: dict = {}

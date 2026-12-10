@@ -281,8 +281,10 @@ class Database:
     def chunks_with_embeddings(self) -> List[sqlite3.Row]:
         return list(
             self.conn.execute(
-                "SELECT doc_id, ord, text, embedding FROM chunks "
-                "WHERE embedding IS NOT NULL"
+                "SELECT chunks.doc_id, chunks.ord, chunks.text, chunks.embedding, "
+                "docs.title AS title FROM chunks "
+                "LEFT JOIN docs ON docs.id=chunks.doc_id "
+                "WHERE chunks.embedding IS NOT NULL"
             ).fetchall()
         )
 

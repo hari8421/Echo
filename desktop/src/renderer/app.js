@@ -84,6 +84,7 @@
   let paletteSearchTimer = null;
   let paletteSessions = [];
   let promptResolver = null;
+  let renderedChatKey = '';
 
   const $ = (id) => document.getElementById(id);
   const el = (tag, cls, text) => {
@@ -230,6 +231,7 @@
     head.append(el('span', 'code-lang', lang || 'text'));
     const copy = el('button', 'code-copy');
     copy.type = 'button';
+    copy.setAttribute('aria-label', `Copy ${lang || 'code'} block`);
     copy.append(icon('i-copy'), document.createTextNode('Copy'));
     copy.addEventListener('click', async () => {
       try {
@@ -251,9 +253,13 @@
 
   const INLINE_RE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(\*[^*\n]+\*)|(_[^_\n]+_)|(~~[^~\n]+~~)|(!?\[[^\]\n]+\]\([^)\s]+\))|(https?:\/\/[^\s<]+)/g;
 
-  function openExternal(url) {
-    if (!/^(https?:|mailto:)/i.test(url)) return;
-    bridge.openExternal(url);
+  async function openExternal(url) {
+    if (!/^https?:/i.test(url)) return;
+    try {
+      await bridge.openExternal(url);
+    } catch (error) {
+      banner(`Could not open the link: ${error.message}`, 'bad');
+    }
   }
 
   function appendInline(parent, text) {
@@ -279,7 +285,7 @@
         parent.append(strike);
       } else if (match[7]) {
         const link = token.match(/^!?\[([^\]]+)\]\(([^)\s]+)\)$/);
-        if (link && /^(https?:|mailto:)/i.test(link[2])) {
+        if (link && /^https?:/i.test(link[2])) {
           const a = el('a', '', '');
           appendInline(a, link[1]);
           a.href = link[2];
@@ -520,6 +526,7 @@
     const copy = el('button', '', '');
     copy.type = 'button';
     copy.title = 'Copy message';
+    copy.setAttribute('aria-label', 'Copy message');
     copy.append(icon('i-copy'));
     copy.addEventListener('click', async () => {
       try {
@@ -535,6 +542,7 @@
       const edit = el('button', '', '');
       edit.type = 'button';
       edit.title = 'Edit and resend from here';
+      edit.setAttribute('aria-label', 'Edit and resend from here');
       edit.append(icon('i-edit'));
       edit.addEventListener('click', () => startEdit(extras.id, content || ''));
       actions.append(edit);
@@ -544,6 +552,7 @@
       const retry = el('button', '', '');
       retry.type = 'button';
       retry.title = 'Regenerate this reply';
+      retry.setAttribute('aria-label', 'Regenerate this reply');
       retry.append(icon('i-retry'));
       retry.addEventListener('click', () => attempt(retryChat, 'Cannot regenerate'));
       actions.append(retry);
@@ -625,11 +634,20 @@
   }
 
   function renderChat() {
+    // State refreshes also update documents, memory and settings. Avoid
+    // reparsing Markdown and rebuilding every message when the chat is unchanged.
+    const key = JSON.stringify([state.session, state.messages]);
+    if (key === renderedChatKey) {
+      updateChatHeader();
+      return;
+    }
+    renderedChatKey = key;
     const box = $('chat-messages');
     clear(box);
     if (!state.messages.length) {
       box.append(emptyState());
       updateContext({ percent: 0 });
+      updateUsage({});
       updateChatHeader();
       return;
     }
@@ -782,6 +800,11 @@
     }
   }
 
+  function boolOption(value, fallback = true) {
+    if (value === undefined || value === null || value === '') return fallback ? '1' : '0';
+    return value === true || value === 1 || value === '1' || value === 'true' ? '1' : '0';
+  }
+
   function renderSettings() {
     const cfg = state.config || {};
     $('cfg-provider').value = cfg.provider || 'openai';
@@ -794,8 +817,8 @@
     $('cfg-retry-delay').value = cfg.llm_retry_delay ?? 1;
     $('cfg-context').value = cfg.context_chars ?? 14000;
     $('cfg-context-summary').value = cfg.context_summary_chars ?? 1800;
-    $('cfg-auto-memory').value = String(cfg.auto_memory ?? true);
-    $('cfg-browser-auto').value = String(cfg.browser_auto_install ?? true);
+    $('cfg-auto-memory').value = boolOption(cfg.auto_memory);
+    $('cfg-browser-auto').value = boolOption(cfg.browser_auto_install);
     $('cfg-system-prompt').value = cfg.system_prompt || '';
     $('cfg-home').textContent = cfg.home || appInfo.home;
     $('settings-home').textContent = `${cfg.home || appInfo.home}/.env`;
@@ -810,9 +833,10 @@
     renderCounters();
     renderSessions();
     renderChat();
-    renderDocs();
-    renderMemory();
-    renderOutbox();
+    // Hidden panels do not need fresh DOM. setTab renders them on demand.
+    if (tab === 'docs') renderDocs();
+    if (tab === 'memory') renderMemory();
+    if (tab === 'outbox') renderOutbox();
     updateModeUI();
     renderPlan();
     if (tab === 'settings') renderSettings();
@@ -828,7 +852,9 @@
   }
 
   async function refreshSessionSearch() {
-    const data = await api(`/api/sessions?q=${encodeURIComponent(sessionQuery)}`);
+    const query = sessionQuery;
+    const data = await api(`/api/sessions?q=${encodeURIComponent(query)}`);
+    if (query !== sessionQuery) return;
     state.sessions = data.sessions || [];
     renderSessions();
   }
@@ -856,6 +882,9 @@
     for (const panel of document.querySelectorAll('.panel')) {
       panel.classList.toggle('active', panel.id === `panel-${name}`);
     }
+    for (const id of ['rename-chat', 'delete-chat', 'context-meter']) {
+      $(id).classList.toggle('hidden', name !== 'chat');
+    }
     $('view-title').textContent = TITLES[name][0];
     $('view-subtitle').textContent = TITLES[name][1];
     document.title = `Echo — ${TITLES[name][0]}`;
@@ -876,7 +905,13 @@
   }
 
   async function selectSession(id) {
+    if (activeStream) {
+      banner('Stop the current reply before switching chats.');
+      return;
+    }
     const data = await api('/api/chat/select', { session: id });
+    pendingRewind = null;
+    renderEditBanner();
     await refreshState(data.session);
     setTab('chat');
     state.attachments = [];
@@ -906,6 +941,7 @@
       renderAttachments();
       renderEditBanner();
       setTab('chat');
+      renderChat();
       await refreshState(data.session);
     } finally {
       creatingChat = false;
@@ -918,6 +954,10 @@
 
   async function deleteChat() {
     if (!state.session) return;
+    if (activeStream) {
+      banner('Stop the current reply before deleting this chat.');
+      return;
+    }
     if (!window.confirm('Delete this chat? Your documents are not affected.')) return;
     const data = await api('/api/chat/delete', { session: state.session });
     pendingRewind = null;
@@ -928,6 +968,10 @@
 
   async function renameChat() {
     if (!state.session) return;
+    if (activeStream) {
+      banner('Stop the current reply before renaming this chat.');
+      return;
+    }
     const current = state.sessions.find((session) => session.id === state.session);
     const title = await showPrompt({
       title: 'Rename chat',
@@ -1096,7 +1140,9 @@
   }
 
   function setStreamStatus(text) {
-    $('stream-status-text').textContent = text || 'Working…';
+    const next = text || 'Working…';
+    const node = $('stream-status-text');
+    if (node.textContent !== next) node.textContent = next;
   }
 
   function renderEditBanner() {
@@ -1104,6 +1150,10 @@
   }
 
   function startEdit(id, content) {
+    if (activeStream) {
+      banner('Stop the current reply before editing an earlier message.');
+      return;
+    }
     pendingRewind = id;
     $('chat-input').value = content;
     resizeInput();
@@ -1130,19 +1180,29 @@
     bubble.replaceChildren();
     if (stream.reasoning) bubble.append(reasoningBlock(stream.reasoning, !stream.done));
     bubble.append(renderMarkdown(stream.content || ''));
-    const traceBox = stream.node._traceBox;
-    clear(traceBox);
-    traceBox.classList.toggle('hidden', !stream.trace.length);
-    for (const entry of stream.trace) traceBox.append(toolCard(entry));
+    if (stream.renderedTraceVersion !== stream.traceVersion) {
+      const traceBox = stream.node._traceBox;
+      clear(traceBox);
+      traceBox.classList.toggle('hidden', !stream.trace.length);
+      for (const entry of stream.trace) traceBox.append(toolCard(entry));
+      stream.renderedTraceVersion = stream.traceVersion;
+    }
+    stream.lastPaint = performance.now();
     scrollToEnd($('chat-messages'));
   }
 
   function scheduleDraft(stream) {
-    if (stream.raf) return;
-    stream.raf = requestAnimationFrame(() => {
-      stream.raf = null;
-      updateDraft(stream);
-    });
+    if (stream.raf || stream.draftTimer) return;
+    // Token deltas can arrive hundreds of times per second. Cap Markdown and
+    // syntax highlighting work at roughly 30 fps instead of once per frame.
+    const elapsed = performance.now() - (stream.lastPaint || 0);
+    stream.draftTimer = setTimeout(() => {
+      stream.draftTimer = null;
+      stream.raf = requestAnimationFrame(() => {
+        stream.raf = null;
+        updateDraft(stream);
+      });
+    }, Math.max(0, 32 - elapsed));
   }
 
   function handleStreamEvent(event) {
@@ -1172,6 +1232,7 @@
         scheduleDraft(stream);
         break;
       case 'tool_start':
+        stream.traceVersion += 1;
         stream.trace.push({
           id: event.id,
           name: event.name,
@@ -1184,6 +1245,7 @@
         scheduleDraft(stream);
         break;
       case 'tool_end': {
+        stream.traceVersion += 1;
         const index = stream.trace.findIndex((entry) => entry.id === event.id);
         const next = {
           id: event.id,
@@ -1211,7 +1273,10 @@
         stream.answer = event.answer || stream.content;
         stream.content = event.answer || stream.content;
         stream.reasoning = event.reasoning || stream.reasoning;
-        stream.trace = Array.isArray(event.trace) ? event.trace : stream.trace;
+        if (Array.isArray(event.trace)) {
+          stream.trace = event.trace;
+          stream.traceVersion += 1;
+        }
         stream.status = event.status || 'done';
         state.session = event.session || state.session;
         state.plan = Array.isArray(event.plan) ? event.plan : state.plan;
@@ -1236,8 +1301,10 @@
     stream.finalized = true;
     if (activeStream === stream) activeStream = null;
     if (stream.raf) cancelAnimationFrame(stream.raf);
+    if (stream.draftTimer) clearTimeout(stream.draftTimer);
     if (stream.stopTimer) clearTimeout(stream.stopTimer);
     stream.raf = null;
+    stream.draftTimer = null;
     setBusy(false);
     stream.node.classList.remove('streaming');
     if (stream.cancelled) {
@@ -1302,10 +1369,14 @@
       content: '',
       reasoning: '',
       trace: [],
+      traceVersion: 0,
+      renderedTraceVersion: -1,
       node,
       done: false,
       finalized: false,
       raf: null,
+      draftTimer: null,
+      lastPaint: 0,
     };
     activeStream = stream;
     setBusy(true);
@@ -1530,16 +1601,32 @@
       model: $('cfg-model').value.trim(),
       base_url: $('cfg-base-url').value.trim(),
       embed_model: $('cfg-embed').value.trim(),
-      temperature: Number($('cfg-temperature').value),
-      max_tool_steps: Number($('cfg-max-steps').value),
-      llm_retries: Number($('cfg-retries').value),
-      llm_retry_delay: Number($('cfg-retry-delay').value),
-      context_chars: Number($('cfg-context').value),
-      context_summary_chars: Number($('cfg-context-summary').value),
       auto_memory: $('cfg-auto-memory').value === '1',
       browser_auto_install: $('cfg-browser-auto').value === '1',
       system_prompt: $('cfg-system-prompt').value,
     };
+    if (!payload.model) throw new Error('Choose a model before saving.');
+    if (!/^https?:\/\//i.test(payload.base_url)) {
+      throw new Error('Enter a valid http(s) model endpoint.');
+    }
+    const numericFields = [
+      ['temperature', 'cfg-temperature', 'Temperature', 0, 2, false],
+      ['max_tool_steps', 'cfg-max-steps', 'Max tool steps', 1, 50, true],
+      ['llm_retries', 'cfg-retries', 'LLM retries', 0, 10, true],
+      ['llm_retry_delay', 'cfg-retry-delay', 'Retry delay', 0, 60, false],
+      ['context_chars', 'cfg-context', 'Context budget', 2000, 200000, true],
+      ['context_summary_chars', 'cfg-context-summary', 'Compact summary length', 200, 20000, true],
+    ];
+    for (const [key, id, label, min, max, integer] of numericFields) {
+      const value = Number($(id).value);
+      if (!Number.isFinite(value) || value < min || value > max || (integer && !Number.isInteger(value))) {
+        throw new Error(`${label} must be ${integer ? 'a whole number' : 'a number'} between ${min} and ${max}.`);
+      }
+      payload[key] = value;
+    }
+    if (payload.context_summary_chars >= payload.context_chars) {
+      throw new Error('Compact summary length must be smaller than the context budget.');
+    }
     const apiKey = $('cfg-api-key').value;
     if (apiKey) payload.api_key = apiKey;
     await api('/api/config', payload);
@@ -1580,6 +1667,10 @@
   }
 
   async function refreshAll() {
+    if (activeStream) {
+      banner('The workspace will refresh when the current reply finishes.');
+      return;
+    }
     await refreshState(state.session);
     if (currentDoc) await attempt(() => selectDoc(currentDoc.id), 'Cannot reload document');
     const modelData = await attempt(loadModels, 'Cannot load models');
@@ -1788,7 +1879,9 @@
       } catch (_) {
         paletteSessions = [];
       }
-      renderPalette(query);
+      if (!$('palette').classList.contains('hidden') && $('palette-input').value.trim() === query) {
+        renderPalette(query);
+      }
     }
   }, 160);
 
@@ -1847,6 +1940,7 @@
     showScreen('boot');
     $('boot-status').textContent = 'Starting Echo backend…';
     $('boot-error').classList.add('hidden');
+    $('boot-actions').classList.add('hidden');
     try {
       await bridge.startBackend();
       $('status-dot').classList.add('ok');
@@ -1864,6 +1958,7 @@
       $('status-text').textContent = 'Backend unavailable';
       $('boot-error').textContent = error.message;
       $('boot-error').classList.remove('hidden');
+      $('boot-actions').classList.remove('hidden');
     }
   }
 
@@ -1876,6 +1971,12 @@
   }
 
   function wire() {
+    $('boot-retry').addEventListener('click', () => attempt(startApp, 'Cannot start Echo'));
+    $('boot-settings').addEventListener('click', () => {
+      showScreen('setup');
+      attempt(refreshSetupInfo, 'Cannot load connection settings');
+    });
+
     $('setup-refresh').addEventListener('click', () => attempt(async () => {
       const setup = await refreshSetupInfo();
       if (setup.endpoint?.models?.length) banner('Model list refreshed.');
@@ -2158,6 +2259,7 @@
     $('boot-status').textContent = 'Echo could not start.';
     $('boot-error').textContent = error.message;
     $('boot-error').classList.remove('hidden');
+    $('boot-actions').classList.remove('hidden');
     showScreen('boot');
   });
 })();

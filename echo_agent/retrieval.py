@@ -71,16 +71,16 @@ class Retriever:
                 score=1.0 / (60 + pos),
             )
 
-        for doc_id, ord_, cos in self._semantic(query, limit * 4):
+        for doc_id, ord_, text, title, cos in self._semantic(query, limit * 4):
             key = (doc_id, ord_)
             if key in hits:
                 hits[key].score += cos
             else:
                 hits[key] = Hit(
                     doc_id=doc_id,
-                    title=self._title(doc_id),
+                    title=title or self._title(doc_id),
                     ord=ord_,
-                    text=self._chunk_text(doc_id, ord_),
+                    text=text,
                     score=cos,
                 )
 
@@ -91,13 +91,7 @@ class Retriever:
         row = self.db.doc(doc_id)
         return row["title"] if row else doc_id
 
-    def _chunk_text(self, doc_id: str, ord_: int) -> str:
-        row = self.db.conn.execute(
-            "SELECT text FROM chunks WHERE doc_id=? AND ord=?", (doc_id, ord_)
-        ).fetchone()
-        return row["text"] if row else ""
-
-    def _semantic(self, query: str, limit: int) -> List[Tuple[str, int, float]]:
+    def _semantic(self, query: str, limit: int) -> List[Tuple[str, int, str, str, float]]:
         if not self.cfg.embed_model:
             return []
         rows = self.db.chunks_with_embeddings()
@@ -107,11 +101,13 @@ class Retriever:
         if not query_vectors:
             return []
         query_vector = query_vectors[0]
-        scored: List[Tuple[str, int, float]] = []
+        scored: List[Tuple[str, int, str, str, float]] = []
         for row in rows:
             vector = load_vector(row["embedding"])
             score = embeddings.cosine(query_vector, vector)
             if score > 0.15:
-                scored.append((row["doc_id"], int(row["ord"]), score))
-        scored.sort(key=lambda item: item[2], reverse=True)
+                scored.append(
+                    (row["doc_id"], int(row["ord"]), row["text"], row["title"], score)
+                )
+        scored.sort(key=lambda item: item[4], reverse=True)
         return scored[:limit]

@@ -6,6 +6,11 @@ const backend = require('./backend');
 const { readAttachments } = require('./attachments');
 const { buildMenu } = require('./menu');
 
+// Keep development windows branded as Echo instead of Electron. Packaged
+// builds already use productName, but the stock development binary does not.
+app.setName('Echo');
+if (process.platform === 'win32') app.setAppUserModelId('com.echo.agent.desktop');
+
 let mainWindow = null;
 let backendProcess = null;
 let backendPromise = null;

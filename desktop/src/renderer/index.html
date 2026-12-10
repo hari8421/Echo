@@ -48,6 +48,10 @@
     <h1>Echo</h1>
     <p id="boot-status">Starting your local agent…</p>
     <pre id="boot-error" class="boot-error hidden"></pre>
+    <div id="boot-actions" class="row boot-actions hidden">
+      <button id="boot-retry" class="btn primary">Try again</button>
+      <button id="boot-settings" class="btn ghost">Connection settings</button>
+    </div>
   </div>
 </div>
 
@@ -135,17 +139,17 @@
           <span id="context-label">context 0%</span>
         </div>
         <button id="toggle-sidebar" class="icon-btn" title="Toggle sidebar (⌘B)" aria-label="Toggle sidebar"><svg><use href="#i-sidebar"></use></svg></button>
-        <button id="new-chat-top" class="btn sm ghost" title="New chat (⌘N)"><svg><use href="#i-plus"></use></svg> New chat</button>
+        <button id="new-chat-top" class="btn sm ghost" title="New chat (⌘N)" aria-label="New chat"><svg><use href="#i-plus"></use></svg><span>New chat</span></button>
         <select id="model-switch" class="pill-select" title="Switch model" aria-label="Switch model"></select>
-        <button id="models-refresh" class="icon-btn" title="Refresh model list"><svg><use href="#i-refresh"></use></svg></button>
-        <button id="palette-btn" class="icon-btn" title="Command palette (⌘K)"><svg><use href="#i-command"></use></svg></button>
-        <button id="theme-btn" class="icon-btn" title="Toggle theme"><svg><use href="#i-moon"></use></svg></button>
-        <button id="refresh" class="icon-btn" title="Refresh"><svg><use href="#i-refresh"></use></svg></button>
-        <button id="rename-chat" class="icon-btn" title="Rename chat"><svg><use href="#i-edit"></use></svg></button>
-        <button id="delete-chat" class="icon-btn danger" title="Delete chat"><svg><use href="#i-trash"></use></svg></button>
+        <button id="models-refresh" class="icon-btn" title="Refresh model list" aria-label="Refresh model list"><svg><use href="#i-refresh"></use></svg></button>
+        <button id="palette-btn" class="icon-btn" title="Command palette (⌘K)" aria-label="Command palette"><svg><use href="#i-command"></use></svg></button>
+        <button id="theme-btn" class="icon-btn" title="Toggle theme" aria-label="Toggle theme"><svg><use href="#i-moon"></use></svg></button>
+        <button id="refresh" class="icon-btn" title="Refresh workspace" aria-label="Refresh workspace"><svg><use href="#i-refresh"></use></svg></button>
+        <button id="rename-chat" class="icon-btn" title="Rename chat" aria-label="Rename chat"><svg><use href="#i-edit"></use></svg></button>
+        <button id="delete-chat" class="icon-btn danger" title="Delete chat" aria-label="Delete chat"><svg><use href="#i-trash"></use></svg></button>
       </div>
     </header>
-    <div id="banner" class="banner hidden"></div>
+    <div id="banner" class="banner hidden" role="status" aria-live="polite"></div>
 
     <div class="panels">
       <section id="panel-chat" class="panel active">
@@ -176,13 +180,13 @@
                   <button data-mode="write" class="mode" title="Polished long-form writing"><svg><use href="#i-edit"></use></svg>Write</button>
                 </div>
                 <label class="composer-model">Model <select id="chat-model" title="Switch model" aria-label="Switch model"></select></label>
-                <div id="stream-status" class="stream-status hidden"><span class="pulse"></span><span id="stream-status-text">Working…</span></div>
+                <div id="stream-status" class="stream-status hidden" role="status" aria-live="polite"><span class="pulse"></span><span id="stream-status-text">Working…</span></div>
               </div>
               <div class="composer-box">
-                <button id="chat-attach" class="attach-btn" title="Attach text files"><svg><use href="#i-attach"></use></svg></button>
-                <textarea id="chat-input" rows="2" placeholder="Ask Echo to write, search, remember, research or draft…"></textarea>
-                <button id="chat-stop" class="send-btn stop hidden" title="Stop generating"><svg><use href="#i-stop"></use></svg></button>
-                <button id="chat-send" class="send-btn" title="Send"><svg><use href="#i-send"></use></svg></button>
+                <button id="chat-attach" class="attach-btn" title="Attach text files" aria-label="Attach text files"><svg><use href="#i-attach"></use></svg></button>
+                <textarea id="chat-input" rows="2" aria-label="Message Echo" placeholder="Ask Echo to write, search, remember, research or draft…"></textarea>
+                <button id="chat-stop" class="send-btn stop hidden" title="Stop generating" aria-label="Stop generating"><svg><use href="#i-stop"></use></svg></button>
+                <button id="chat-send" class="send-btn" title="Send" aria-label="Send message"><svg><use href="#i-send"></use></svg></button>
               </div>
               <div class="composer-foot">
                 <span class="hint"><kbd>↵</kbd> send · <kbd>⇧↵</kbd> new line · <kbd>⌘K</kbd> commands</span>
@@ -218,8 +222,8 @@
           <div class="composer">
             <div class="composer-shell">
               <div class="composer-box">
-                <textarea id="ask-input" rows="2" placeholder="Ask a question about your documents…"></textarea>
-                <button id="ask-send" class="send-btn" title="Ask"><svg><use href="#i-send"></use></svg></button>
+                <textarea id="ask-input" rows="2" aria-label="Question about your documents" placeholder="Ask a question about your documents…"></textarea>
+                <button id="ask-send" class="send-btn" title="Ask" aria-label="Ask your documents"><svg><use href="#i-send"></use></svg></button>
               </div>
               <div class="composer-foot"><span class="hint">Answers are grounded in retrieved excerpts with sources.</span></div>
             </div>
@@ -290,11 +294,11 @@
             <h2>Agent behavior</h2>
             <div class="form-grid">
               <label>Temperature<input id="cfg-temperature" type="number" step="0.1" min="0" max="2"></label>
-              <label>Max tool steps<input id="cfg-max-steps" type="number" step="1" min="1"></label>
+              <label>Max tool steps<input id="cfg-max-steps" type="number" step="1" min="1" max="50"></label>
               <label>LLM retries<input id="cfg-retries" type="number" step="1" min="0" max="10"></label>
-              <label>Retry delay (seconds)<input id="cfg-retry-delay" type="number" step="0.5" min="0"></label>
-              <label>Context budget (characters)<input id="cfg-context" type="number" step="1000" min="2000"></label>
-              <label>Compact summary length<input id="cfg-context-summary" type="number" step="100" min="200"></label>
+              <label>Retry delay (seconds)<input id="cfg-retry-delay" type="number" step="0.5" min="0" max="60"></label>
+              <label>Context budget (characters)<input id="cfg-context" type="number" step="1000" min="2000" max="200000"></label>
+              <label>Compact summary length<input id="cfg-context-summary" type="number" step="100" min="200" max="20000"></label>
               <label>Auto memory<select id="cfg-auto-memory"><option value="1">Enabled</option><option value="0">Disabled</option></select></label>
               <label>Browser auto-install<select id="cfg-browser-auto"><option value="1">Enabled</option><option value="0">Disabled</option></select></label>
               <label>Workspace<code class="static-field" id="cfg-home"></code></label>
